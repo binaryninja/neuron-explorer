@@ -13,6 +13,8 @@ import argparse
 import json
 import os
 
+import config  # noqa: F401 — establish offline policy before importing Hugging Face
+
 import numpy as np
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -26,8 +28,8 @@ ap.add_argument("--lenses", nargs="+", default=["r", "jpp"])
 a = ap.parse_args()
 dev = torch.device("cuda" if torch.cuda.is_available() else "mps")
 
-cfg = AutoConfig.from_pretrained(a.model).get_text_config()
-model = AutoModelForCausalLM.from_pretrained(a.model, config=cfg, dtype=torch.bfloat16).to(dev).eval()
+cfg = AutoConfig.from_pretrained(a.model, local_files_only=True).get_text_config()
+model = AutoModelForCausalLM.from_pretrained(a.model, local_files_only=True, config=cfg, dtype=torch.bfloat16).to(dev).eval()
 lm = model.model
 head = model.lm_head.weight.detach().float()
 gain, eps = 1 + lm.norm.weight.detach().float(), lm.norm.eps

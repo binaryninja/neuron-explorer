@@ -1,5 +1,28 @@
 # Research log: steering-first neuron explorer
 
+## 2026-12-03 — steering effectiveness and reliability overhaul
+
+**NVFP4 micro-block collateral corruption & exact output-site default.** Beyond clipping past `d_sat` (affecting
+23.4% of `logs/security-rerank-27b.json` rows at dose 0.4 and 75.0% at dose 0.8), input-site pushes on a quantized
+`down_proj` inflate the shared 16-neuron NVFP4 block scale and corrupt the other 15 neurons *even below `d_sat`*.
+Measured on SM120 Blackwell `ModelOptLinear` (`[5120, 17408]`, L46 calibrated `ceiling=36.0`, `d_sat=0.261`):
+
+| dose | input push err | output push err | input neighbor L2 loss | input neighbors zeroed | output neighbor loss |
+|---|---|---|---|---|---|
+| 0.05 | 12.3% | 0.000% | 14.3% | 5.4% | 0.0% |
+| 0.20 (< `d_sat`) | 10.6% | 0.000% | 49.5% | 50.0% | 0.0% |
+| 0.30 | 14.9% | 0.000% | 61.9% | 63.3% | 0.0% |
+| 0.40 | 34.8% | 0.000% | 61.9% | 63.3% | 0.0% |
+| 0.80 | 67.2% | 0.000% | 61.9% | 63.3% | 0.0% |
+
+End-to-end on `Qwen/Qwen3.5-0.8B` with L14 `down_proj` quantized to SM120 NVFP4 (`d_sat=0.201`, `L14 N935`),
+input-site verdict logits flatlined at `+4.12` for doses `0.3..0.8`, while output-site tracked the BF16 dequantized
+reference (`+4.61/+4.61` at 0.4, `+5.46/+5.45` at 0.6, `+6.64/+6.85` at 0.8) with **37× lower KL error** at dose 0.8
+(`0.00066` vs `0.02462`). Added exact single-column NVFP4/FP8 decoders `ModelOptLinear.column(n)` / `columns(indices)`
+in `explorer/nvfp4.py` (`rtol=0, atol=0` vs `.weight[:, n].float()`, saving **169.9 MiB** peak VRAM per lookup on
+`[5120, 17408]`: `223.3 MiB` vs `393.2 MiB`), and switched the default across `explorer/steering.py`,
+`explorer/runtime.py`, `explorer/server.py`, `explorer/agent_mcp.py`, `sweep/security_causal_sweep.py`,
+
 ## Framing (2026-10-18)
 
 **Question.** Can we label every neuron in a layer by what it *writes* (steering rollouts), instead of only by what
@@ -280,3 +303,33 @@ Per-layer Spearman ρ between the two scores is 0.84–0.95. The hypothesis is d
 **Captures lost and rebuilt.** The sweep's fork captures (MLP input at layers L, L+1, L+4, L+8 at the last prompt token) were never pulled from the pods before deletion. A capture depends only on (direction, dose, prompt), because the push applies at every prompt position, so it can be rebuilt by prefill. `sweep/capture_prefill.py` does that, about 800 rollouts/s on a 4090. Against the fork's own surviving end-to-end captures (294 rollouts, 4 layers) the median relative error is 1.1–1.5% and the max 2%. That is the same bf16 band as the original HF-vs-fork equivalence check. All 32 runs are rebuilt (6.2 GB, `captures/<run>.mlp_in.npy`, rows aligned to jsonl lines). Lesson for the pipeline: pulling a sweep means runs, stats *and* captures, checked by listing every output directory the run's meta names.
 
 **Embeddings** UMAPs now exist for all 30 subset layers. Each took about 50 s of CPU-bound UMAP on the pod.
+
+## 2026-11-12 — live activation-sequence monitor
+
+**Design.** Live generation can now match an ordered sequence of raw MLP-neuron thresholds without capturing an
+activation layer. The existing `down_proj` pre-hook retains a tensor view of only the currently expected neuron (and
+step zero when a failed partial match may restart). It does no copy, cast, gather kernel or synchronization. The next
+sampled-token read already synchronizes the CUDA stream; immediately afterward the monitor copies one to a few scalar
+values and advances a per-row automaton on CPU. Thus a 32-step sequence has the same steady-state work as a one-step
+sequence. `max_gap` permits non-matching tokens. Matches include the generated-token position/id/text and each raw
+activation in the completed sequence. Monitoring the three steered rows keeps independent state per row.
+
+**Why not a GPU automaton here.** The first implementation gathered every sequence entry and expressed thresholding
+and state transitions as eager PyTorch tensor operations. On Qwen3.8-27B-NVFP4 it added many tiny kernels and measured
+roughly +2–9%, noisily increasing with watched layers. That is appropriate only as one fused CUDA/Triton op inside a
+graphed engine. The HF decoder already has a per-token host synchronization, so doing the tiny state transition there
+is strictly less machinery.
+
+**5090 measurement.** Qwen3.8-27B-NVFP4, 64 requested greedy tokens, five rotated rounds, median request time:
+
+| condition | time | requested tok/s | vs baseline |
+|---|---:|---:|---:|
+| baseline | 4,630.0 ms | 13.82 | — |
+| 1-step sequence | 4,629.1 ms | 13.83 | −0.02% |
+| 8-step sequence | 4,579.3 ms | 13.98 | −1.10% |
+| 32-step sequence | 4,693.8 ms | 13.63 | +1.38% |
+
+The spread is run noise rather than sequence-length scaling. A real zero-threshold L0/N0 monitor emitted a live event
+on the GPU with raw activation 0.00528. Greedy output was asserted identical in every benchmark condition. The host is
+currently missing `causal_conv1d`, so Qwen's convolution uses Transformers' slower reference implementation in both
+baseline and monitored conditions.

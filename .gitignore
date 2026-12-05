@@ -33,3 +33,13 @@ explorer/cache/rjpp/
 explorer/cache/jlens/
 explorer/cache/ffw/
 explorer/cache/slens/
+
+# model-specific generated artifacts
+explorer/cache/*--*/
+
+# head bases, memory-mapped by the runtime (rebuilt on first use)
+explorer/cache/head_bases_*
+
+# RunPod causal sweep bundle + mirrored results
+/rp-job/
+/rp-out/

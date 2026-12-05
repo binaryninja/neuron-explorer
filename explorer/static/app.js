@@ -45,6 +45,8 @@ const MUL_STEPS = [...Array.from({ length: 9 }, (_, i) => i * 0.5), 5, 6, 8, 12,
 
 const index = await api("/api/index");
 const arch = index.arch;
+document.title = `${index.model.split("/").pop()} · neuron explorer`;
+document.querySelector("header").title = index.model;
 const tip = $("#tip");
 
 // ---------- map ----------
@@ -638,6 +640,7 @@ async function openNeuron(layer, n, kind = "neuron", push = true, fly = true) {
   flushName();
   if (running) running.abort();
   state.focus = { layer, n, kind }; state.unit = null;
+  $("#weight-lab-link").href = kind === "neuron" ? `/weights.html?layer=${layer}&n=${n}` : "/weights.html";
   state.lens = null; state.con = null; state.lensError = null; state.conError = null;
   map.selectHead(null); state.headInfo = null; state.nheads = null; $("#f-name").style.display = ""; lightHeads(state.inf.pos);
   if (map.layerMode !== null && map.layerMode !== layer) map.enterLayer(layer);
@@ -945,6 +948,7 @@ $("#c-form").addEventListener("submit", async e => {
         if (!line.startsWith("data: ")) continue;
         const ev = JSON.parse(line.slice(6));
         if (ev.error) turn.error = ev.error;
+        if (ev.monitor) continue;
         if (ev.row == null) continue;
         turn.replies[ev.row] += ev.t;
         cols[ev.row].lastChild.nodeType === 3 ? (cols[ev.row].lastChild.textContent += ev.t) : cols[ev.row].append(ev.t);

@@ -15,6 +15,8 @@ import json
 import os
 import time
 
+import config  # noqa: F401 — establish offline policy before importing Hugging Face
+
 import numpy as np
 import torch
 from huggingface_hub import snapshot_download
@@ -27,7 +29,7 @@ ap.add_argument("--out", default=os.path.join(os.path.dirname(os.path.abspath(__
 a = ap.parse_args()
 dev = "cuda" if torch.cuda.is_available() else "mps"
 
-root = snapshot_download(a.model, allow_patterns=["*.safetensors", "*.json"])
+root = snapshot_download(a.model, local_files_only=True, allow_patterns=["*.safetensors", "*.json"])
 index = json.load(open(os.path.join(root, "model.safetensors.index.json")))["weight_map"]
 cfg = json.load(open(os.path.join(root, "config.json")))["text_config"]
 L, N, K = cfg["num_hidden_layers"], cfg["intermediate_size"], a.k

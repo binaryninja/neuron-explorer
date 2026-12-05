@@ -1,0 +1,8 @@
+# Optional Track B forensics convenience packages (NOT required by Core Track A,
+# Dense D1-D3, or server.py, which run natively inside .venv using locked
+# pyproject.toml / uv.lock dependencies).
+# Kept outside pyproject.toml so uv.lock and .venv remain untouched.
+duckdb>=1.1
+zarr>=2.18,<3
+numcodecs>=0.13,<0.16
+pillow>=10

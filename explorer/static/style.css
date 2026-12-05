@@ -348,3 +348,6 @@ tr.con .logit .tok { font-size: 10.5px; }
 .ex .ctx .v { flex: none; width: 34px; text-align: right; font: 10.5px var(--mono); color: var(--faint); font-variant-numeric: tabular-nums; }
 .ex .lrow { margin-top: 6px; }
 .ex .chip { cursor: default; } .ex .chip:hover { background: var(--raise); }
+/* Entry to the local weight research workspace; follows the selected neuron. */
+.research-link { color: var(--accent, #ffd27a); text-decoration: none; font: inherit; padding: 7px 10px; white-space: nowrap; border: 1px solid #454035; border-radius: 4px; }
+.research-link:hover, .research-link:focus-visible { background: #343027; outline-color: #ffd27a; }

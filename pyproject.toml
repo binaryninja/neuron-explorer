@@ -4,13 +4,21 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "torch",
-    "transformers",
+    "transformers>=5.20.1",
     "safetensors",
     "numpy",
     "datasets",
     "accelerate",
     "fastapi>=0.146.0",
+    "jsonschema>=4.23",
     "uvicorn>=0.54.0",
     "sentence-transformers>=6.1.0",
     "umap-learn>=0.5.12",
+]
+
+[project.optional-dependencies]
+nvfp4 = [
+    "flash-linear-attention>=0.6.0",
+    "flashinfer-python[cu13]>=0.7.3",
+    "nvidia-cuda-nvcc>=13.2",
 ]

@@ -11,6 +11,8 @@ import argparse
 import json
 import os
 
+import config  # noqa: F401 — establish offline policy before importing Hugging Face
+
 import numpy as np
 import umap
 from huggingface_hub import snapshot_download
@@ -23,7 +25,7 @@ ap.add_argument("--pca", type=int, default=50)
 ap.add_argument("--neighbors", type=int, default=30)
 a = ap.parse_args()
 
-root = snapshot_download(a.model, allow_patterns=["*.safetensors", "*.json"])
+root = snapshot_download(a.model, local_files_only=True, allow_patterns=["*.safetensors", "*.json"])
 index = json.load(open(os.path.join(root, "model.safetensors.index.json")))["weight_map"]
 cfg = json.load(open(os.path.join(root, "config.json")))["text_config"]
 L, N = cfg["num_hidden_layers"], cfg["intermediate_size"]

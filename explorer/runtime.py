@@ -10,13 +10,17 @@ import os
 import sqlite3
 import threading
 
+from config import CACHE, MODEL, MODEL_REVISION
+
 import numpy as np
 import torch
 import torch.nn.functional as F
-from transformers import AutoTokenizer, Qwen3_5ForConditionalGeneration
+from transformers import AutoConfig, AutoTokenizer, Qwen3_5ForConditionalGeneration
 from transformers.models.qwen3_5.modeling_qwen3_5 import apply_rotary_pos_emb, l2norm
 
-MODEL = os.environ.get("EXPLORER_MODEL", "Qwen/Qwen3.5-4B")
+from activation_monitor import ActivationSequenceMonitor
+from steering import SteeringController, decode_down_col
+
 NO_MODEL = bool(os.environ.get("EXPLORER_NO_MODEL"))  # cache-only: never download or load weights
 REFERENCE_TEXT = (
     "The history of the region is long and varied. Farmers settled the river valley first, then traders arrived, "
@@ -26,7 +30,6 @@ REFERENCE_TEXT = (
 )
 
 
-CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "cache")
 RJPP = os.path.join(CACHE, "rjpp")  # bubskee/qwen3.5-4b-r-jpp-lenses, downloaded here
 
 
@@ -53,7 +56,9 @@ class Runtime:
         self.model = self.tok = None
         self.status = "idle"
         self.resid_p50 = {}
-        self._push = None  # [(layer, neuron, mode, per-row values tensor)], any number of neurons at once (neuron None = all)
+        self._push = None  # legacy direct pre-hook push list if set externally
+        self._steer = None  # active SteeringController (exact output-site steering, gating, norm preservation)
+        self._down_col_cache = {}  # (layer, n) -> float32 tensor [hidden]
         self._heads = None  # [(layer, head, scale)]: attention heads scaled (0 = ablated) during a read; head None = all
         self._read = None  # (layer, neuron) while reading
         self._seen = {}
@@ -62,6 +67,7 @@ class Runtime:
         self._capture_from = 0
         self._capture_full = None
         self._capture_heads = None  # while set: each layer's query/key side and each head's write size, per token
+        self._monitor = None  # selected-neuron temporal monitor during live generation
         self.heads = None  # the last text's captures: {"T", "q", "writes"}, see full_activations(heads=True)
         self._lens_cache = {}
 
@@ -76,17 +82,24 @@ class Runtime:
                 return
             self.status = "loading"
             dev = "mps" if torch.backends.mps.is_available() else ("cuda" if torch.cuda.is_available() else "cpu")
-            self.tok = AutoTokenizer.from_pretrained(MODEL)
+            self.tok = AutoTokenizer.from_pretrained(MODEL, revision=MODEL_REVISION, local_files_only=True)
             # straight onto the device: loading on cpu and then moving needs two copies of the weights at once
             if dev == "mps":  # one tensor at a time: transformers' threaded loading can deadlock copying to mps
                 os.environ.setdefault("HF_DEACTIVATE_ASYNC_LOAD", "1")
-            m = Qwen3_5ForConditionalGeneration.from_pretrained(MODEL, dtype=torch.bfloat16, device_map=dev).eval()
+            cfg = AutoConfig.from_pretrained(MODEL, revision=MODEL_REVISION, local_files_only=True)
+            if getattr(cfg, "quantization_config", {}).get("quant_method") == "modelopt":
+                from nvfp4 import load_modelopt
+                m = load_modelopt(MODEL, cfg, dev, revision=MODEL_REVISION).eval()
+            else:
+                m = Qwen3_5ForConditionalGeneration.from_pretrained(
+                    MODEL, revision=MODEL_REVISION, local_files_only=True, dtype=torch.bfloat16, device_map=dev).eval()
             m.model.visual = None  # the vision tower is never used; frees its weights
             if dev == "mps":
                 torch.mps.empty_cache()
             self.dev, self.model, self.lm = dev, m, m.model.language_model
             for i, layer in enumerate(self.lm.layers):
                 layer.mlp.down_proj.register_forward_pre_hook(self._hook(i))
+                layer.mlp.down_proj.register_forward_hook(self._down_out_hook(i))
                 layer.register_forward_hook(self._resid_hook(i))
                 # attention output projection: its input is the heads side by side (full attention: o_proj, 16 x 256
                 # after the output gate; linear attention: out_proj, 32 value heads x 128 after the gated norm)
@@ -105,6 +118,8 @@ class Runtime:
     def _hook(self, i):
         def hook(mod, inp):
             h = inp[0]
+            if self._monitor is not None:
+                self._monitor.observe(i, h)
             if self._capture_full is not None:
                 self._capture_full[i] = h[0].float().cpu()  # [tokens, inter]
             if self._capture_all is not None:
@@ -115,6 +130,10 @@ class Runtime:
             if self._read is not None and self._read[0] == i:
                 n = self._read[1]
                 self._seen["act"] = h[0, :, n].float().cpu()
+            if self._steer is not None:
+                h_mod = self._steer.pre_hook(i, mod, h)
+                if h_mod is not None:
+                    return (h_mod,)
             mine = [p for p in self._push if p[0] == i] if self._push else []
             if mine:
                 h = h.clone()
@@ -126,6 +145,13 @@ class Runtime:
                     else:
                         h[:, :, n] = h[:, :, n] + vals[:, None].to(h.dtype)
                 return (h,)
+        return hook
+
+    def _down_out_hook(self, i):
+        def hook(mod, inp, out):
+            if self._steer is not None:
+                return self._steer.out_hook(i, mod, out)
+            return None
         return hook
 
     def _mlp_in_hook(self, i):
@@ -412,15 +438,42 @@ class Runtime:
             self._db.commit()
         return out
 
+    def _bases_map(self, name, cols, write=False):
+        """A stack of head bases, float16 [hidden, cols], memory-mapped from a file in the model's cache dir. The 27B's
+        stacks total 10 GB: mapped, the kernel pages them in for a query and drops them again when memory is short,
+        where tensors in process memory stayed for good. Read-only maps are private; write=True creates the file."""
+        hidden = self.lm.layers[0].mlp.down_proj.out_features
+        return torch.from_file(os.path.join(CACHE, f"head_bases_{name}.f16"), shared=write, size=hidden * cols,
+                               dtype=torch.float16).view(hidden, cols)
+
+    def _bases_spans(self, name, spans=None):
+        """The spans of the stacks saved under `name` (None before they are complete); with spans, saves them, last."""
+        path = os.path.join(CACHE, f"head_bases_{name}.json")
+        if spans is not None:
+            with open(path + ".tmp", "w") as f:
+                json.dump(spans, f)
+            os.replace(path + ".tmp", path)
+        return json.load(open(path)) if os.path.exists(path) else None
+
     @_locked
     def _head_bases(self):
         """Orthonormal bases of every head's read space (value rows after the pre-attention norm weight) and write
         space (output columns, after the gated norm weight on linear layers), stacked: (QV [hidden, sum hd],
-        QO [hidden, sum hd], [(layer, head, start, end)])."""
+        QO [hidden, sum hd], [(layer, head, start, end)]). Built once per model, on disk (_bases_map)."""
         if getattr(self, "_hb", None) is not None:
             return self._hb
         self.ensure_loaded()
-        qv, qo, spans, at = [], [], [], 0
+        spans = self._bases_spans("vo")
+        if spans is None:
+            spans = self._build_head_bases()
+        self._hb = (self._bases_map("v", spans[-1][3]), self._bases_map("o", spans[-1][3]), spans)
+        return self._hb
+
+    def _build_head_bases(self):
+        cols = sum((lay.self_attn.o_proj if hasattr(lay, "self_attn") else lay.linear_attn.out_proj).in_features
+                   for lay in self.lm.layers)
+        qv, qo = self._bases_map("v", cols, True), self._bases_map("o", cols, True)
+        spans, at = [], 0
         with self.lock, torch.inference_mode():
             for l, lay in enumerate(self.lm.layers):
                 g = 1.0 + lay.input_layernorm.weight.float()
@@ -435,10 +488,11 @@ class Runtime:
                               a.out_proj.weight[:, h * hd:(h + 1) * hd].float() * a.norm.weight.float())
                              for h in range(a.num_v_heads)]
                 for h, (WV, WO) in enumerate(heads):
-                    qv.append(torch.linalg.qr(WV.T.cpu())[0]); qo.append(torch.linalg.qr(WO.cpu())[0])
+                    qv[:, at:at + hd] = torch.linalg.qr(WV.T)[0].half().cpu()
+                    qo[:, at:at + hd] = torch.linalg.qr(WO)[0].half().cpu()
                     spans.append((l, h, at, at + hd)); at += hd
-        self._hb = (torch.cat(qv, 1).to(self.dev), torch.cat(qo, 1).to(self.dev), spans)
-        return self._hb
+        del qv, qo  # unmapped: the files are complete before their spans say so
+        return self._bases_spans("vo", spans)
 
     @_locked
     def neuron_heads(self, layer, n):
@@ -452,8 +506,8 @@ class Runtime:
             d = me.mlp.down_proj.weight[:, n].float()
             w = 1.0 + me.post_attention_layernorm.weight.float()
             gr, ur = me.mlp.gate_proj.weight[n].float() * w, me.mlp.up_proj.weight[n].float() * w
-            pr = (QV.T @ d).cpu()  # projections of the down column on every head's read basis
-            pg, pu = (QO.T @ gr).cpu(), (QO.T @ ur).cpu()
+            pr = (QV.T @ d.half().cpu()).float()
+            pg, pu = (QO.T @ gr.half().cpu()).float(), (QO.T @ ur.half().cpu()).float()
         dn, gn, un, hid = float(d.norm()), float(gr.norm()), float(ur.norm()), d.shape[0]
         reads, writes = [], []
         for l, h, a, b in spans:
@@ -480,10 +534,20 @@ class Runtime:
         if getattr(self, "_qkb", None) is not None:
             return self._qkb
         self.ensure_loaded()
+        saved = self._bases_spans("qk")
+        if saved is None:
+            saved = self._build_qk_bases()
+        self._qkb = {role: (self._bases_map(role, spans[-1][3]), spans) for role, spans in saved.items()}
+        return self._qkb
+
+    def _build_qk_bases(self):
         out = {}
         with self.lock, torch.inference_mode():
             for role in ("q", "k"):
-                cols, spans, at = [], [], 0
+                full = lambda a: a.o_proj.in_features if role == "q" else a.k_proj.out_features
+                cols = self._bases_map(role, sum(full(lay.self_attn) if hasattr(lay, "self_attn") else lay.linear_attn.key_dim
+                                                 for lay in self.lm.layers), True)
+                spans, at = [], 0
                 for l, lay in enumerate(self.lm.layers):
                     g = 1.0 + lay.input_layernorm.weight.float()
                     if hasattr(lay, "self_attn"):
@@ -491,21 +555,21 @@ class Runtime:
                         nq, nkv = a.o_proj.in_features // hd, a.k_proj.out_features // hd
                         if role == "q":
                             Wq = a.q_proj.weight.view(nq, 2 * hd, -1)[:, :hd]
-                            units = [(Wq[h], [h]) for h in range(nq)]
+                            units = [(Wq[h].clone(), [h]) for h in range(nq)]
                         else:
                             rep = nq // nkv
-                            units = [(a.k_proj.weight[kv * hd:(kv + 1) * hd], list(range(kv * rep, (kv + 1) * rep))) for kv in range(nkv)]
+                            units = [(a.k_proj.weight[kv * hd:(kv + 1) * hd].clone(), list(range(kv * rep, (kv + 1) * rep))) for kv in range(nkv)]
                     else:
                         a = lay.linear_attn; hd = a.head_k_dim; rep = a.num_v_heads // a.num_k_heads
                         o = 0 if role == "q" else a.key_dim
-                        units = [(a.in_proj_qkv.weight[o + kh * hd:o + (kh + 1) * hd], list(range(kh * rep, (kh + 1) * rep)))
+                        units = [(a.in_proj_qkv.weight[o + kh * hd:o + (kh + 1) * hd].clone(), list(range(kh * rep, (kh + 1) * rep)))
                                  for kh in range(a.num_k_heads)]
                     for W, hs in units:
-                        cols.append(torch.linalg.qr((W.float() * g).T.cpu())[0].half())
+                        cols[:, at:at + W.shape[0]] = torch.linalg.qr((W.float() * g).T)[0].half().cpu()
                         spans.append((l, hs, at, at + W.shape[0])); at += W.shape[0]
-                out[role] = (torch.cat(cols, 1).to(self.dev), spans)
-        self._qkb = out
-        return out
+                del cols
+                out[role] = spans
+        return self._bases_spans("qk", out)
 
     @_locked
     def neuron_head_roles(self, layer, n, k=8):
@@ -518,7 +582,7 @@ class Runtime:
         with self.lock, torch.inference_mode():
             d = self.lm.layers[layer].mlp.down_proj.weight[:, n].float()
             dn = float(d.norm())
-            proj = {r: (B.T @ d.half()).float().cpu() for r, (B, _) in qk.items()}
+            proj = {r: (B.T @ d.half().cpu()).float() for r, (B, _) in qk.items()}
         roles = {}
         for r, (_, spans) in qk.items():  # shares relative to a random direction's, as in neuron_heads
             side = [(l, hs, float(proj[r][a:b].norm()) / dn / ((b - a) / d.shape[0]) ** 0.5) for l, hs, a, b in spans if l > layer]
@@ -549,9 +613,17 @@ class Runtime:
 
     def _resid_hook(self, i):
         def hook(mod, inp, out):
-            if self._seen.get("want_resid") == i:
+            if self._steer is not None:
+                mod_out = self._steer.resid_hook(i, out)
+                if mod_out is not None:
+                    out = mod_out
+            if self._seen.get("want_all_resid"):
+                h = out[0] if isinstance(out, tuple) else out
+                self._seen.setdefault("all_resid", {})[i] = float(h[0, 1:].float().norm(dim=-1).median().cpu())
+            elif self._seen.get("want_resid") == i:
                 h = out[0] if isinstance(out, tuple) else out
                 self._seen["resid"] = h[0, 1:].float().norm(dim=-1).cpu()
+            return out
         return hook
 
     def layer_resid_p50(self, layer):
@@ -560,18 +632,32 @@ class Runtime:
         path = os.path.join(self.stats_dir, f"q35-4b_L{layer}.npz")
         if os.path.exists(path):
             v = float(np.load(path)["resid_norm_q10_50_90"][1])
-        else:
-            ids = self.tok(REFERENCE_TEXT, return_tensors="pt").input_ids.to(self.dev)
-            self._seen["want_resid"] = layer
+            self.resid_p50[layer] = v
+            return v
+        # Calibrate every layer in one forward pass instead of running REFERENCE_TEXT once per layer.
+        ids = self.tok(REFERENCE_TEXT, return_tensors="pt").input_ids.to(self.dev)
+        self._seen["want_all_resid"] = True
+        self._seen["all_resid"] = {}
+        try:
             with torch.inference_mode():
                 self.lm(input_ids=ids, use_cache=False)
-            self._seen.pop("want_resid")
-            v = float(self._seen.pop("resid").median())
-        self.resid_p50[layer] = v
-        return v
+            captured = self._seen.pop("all_resid", {})
+        finally:
+            self._seen.pop("want_all_resid", None)
+            self._seen.pop("all_resid", None)
+        for li, val in captured.items():
+            self.resid_p50.setdefault(li, val)
+        return self.resid_p50[layer]
 
     def down_col(self, layer, n):
-        return self.lm.layers[layer].mlp.down_proj.weight[:, n].float()
+        key = (int(layer), int(n))
+        col = self._down_col_cache.get(key)
+        if col is None:
+            col = decode_down_col(self.lm.layers[key[0]].mlp.down_proj, key[1])
+            if len(self._down_col_cache) >= 4096:
+                self._down_col_cache.clear()
+            self._down_col_cache[key] = col
+        return col
 
     # ---------- steering ----------
     def chat_ids(self, prompt):
@@ -581,82 +667,158 @@ class Runtime:
         enc = self.tok.apply_chat_template(messages, add_generation_prompt=True, enable_thinking=False, tokenize=True)
         return list(enc["input_ids"] if hasattr(enc, "keys") else enc)
 
-    def steer_stream(self, layer, n, rows_messages, dose, mode, max_new=200, cancel=None):
+    def steer_stream(self, layer, n, rows_messages, dose, mode, max_new=200, cancel=None,
+                     monitor=None, on_monitor=None, site="output", norm_preserve=False, scope="all", gate=None):
         """Greedy-decodes three conversations in one batch: row 0 pushed up, row 1 unsteered, row 2 pushed down.
         rows_messages holds each row's own message list (the rows can differ in length; they are left-padded).
         Yields (row, text_delta), then (None, None)."""
-        yield from self.steer_multi([(layer, n, dose, mode)], rows_messages, max_new, cancel)
+        yield from self.steer_multi([(layer, n, dose, mode)], rows_messages, max_new, cancel,
+                                    monitor=monitor, on_monitor=on_monitor,
+                                    site=site, norm_preserve=norm_preserve, scope=scope, gate=gate)
 
-    def steer_multi(self, pushes, rows_messages, max_new=200, cancel=None, temperature=0.0, repetition_penalty=1.0, seed=0, min_p=0.0):
+    def steer_multi(self, pushes, rows_messages, max_new=200, cancel=None, temperature=0.0,
+                    repetition_penalty=1.0, seed=0, min_p=0.0, monitor=None, on_monitor=None,
+                    site="output", norm_preserve=False, scope="all", gate=None):
         """steer_stream for any number of neurons at once: pushes = [(layer, n, dose, mode)], all applied together.
-        Each is reversed in row 2 the same way a single neuron is (add: -dose; mul: x -dose). Greedy by default; with
-        temperature > 0 each row samples from its own generator seeded with `seed` (so a run repeats exactly), keeping
-        only tokens with at least min_p times the top token's probability.
+        Each is reversed in row 2 the same way a single neuron is (add/clamp: -dose; mul: x -dose). Greedy by default;
+        with temperature > 0 each row samples from its own generator seeded with `seed` (so a run repeats exactly),
+        keeping only tokens with at least min_p times the top token's probability.
         repetition_penalty > 1 divides positive logits (multiplies negative ones) of every token already in the row's
-        prompt or output, as in transformers."""
+        prompt or output, as in transformers. `monitor` is an activation sequence spec; `on_monitor(event)` receives
+        completed matches without changing the usual (row, text_delta) stream.
+        `site='output'` (default) applies exact residual corrections at down_proj's output, eliminating NVFP4/FP8
+        input saturation and 16-element micro-block neighbor corruption. `norm_preserve=True` preserves each steered
+        token's layer residual norm; `scope` ('all'|'gen'|'decode') restricts which tokens are steered; `gate`
+        optionally conditions pushes on detector neuron activation(s)."""
         self.ensure_loaded()
         with self.lock:
-            if cancel is not None and cancel.is_set():
-                yield None, None
-                return
-            try:
-                push = [self._push_entry(layer, n, dose, mode, (1, 0, -1)) for layer, n, dose, mode in pushes]
-                seqs = [self.messages_ids(m) for m in rows_messages]
-                T = max(map(len, seqs))
-                pad = self.tok.pad_token_id if self.tok.pad_token_id is not None else 0
-                ids = torch.tensor([[pad] * (T - len(q)) + q for q in seqs], device=self.dev)
-                mask = torch.tensor([[0] * (T - len(q)) + [1] * len(q) for q in seqs], device=self.dev)
-                pos = (mask.cumsum(-1) - 1).clamp(min=0)
-                eos = self.tok.convert_tokens_to_ids("<|im_end|>")
-                done, out_ids, sent = [False] * 3, [[] for _ in range(3)], [""] * 3
-                gens = [torch.Generator().manual_seed(int(seed)) for _ in range(3)]
-                seen = None
-                if repetition_penalty != 1.0:
-                    seen = torch.zeros(3, self.model.lm_head.out_features, dtype=torch.bool, device=self.dev)
-                    for r, q in enumerate(seqs):
-                        seen[r, torch.tensor(q, device=self.dev)] = True
-                self._push = push
-                with torch.inference_mode():
-                    out = self.model(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=True,
-                                     logits_to_keep=1)
-                    for _ in range(max_new):
-                        if cancel is not None and cancel.is_set():
-                            break
-                        logits = out.logits[:, -1].float()
-                        if seen is not None:
-                            pen = torch.where(logits > 0, logits / repetition_penalty, logits * repetition_penalty)
-                            logits = torch.where(seen, pen, logits)
-                        if temperature > 0:
-                            probs = torch.softmax(logits / temperature, -1)
-                            if min_p > 0:
-                                probs = torch.where(probs >= min_p * probs.max(-1, keepdim=True).values, probs, 0.0)
-                                probs = probs / probs.sum(-1, keepdim=True)
-                            probs = probs.cpu()
-                            nxt = torch.cat([torch.multinomial(probs[r], 1, generator=gens[r]) for r in range(3)]).to(self.dev)
-                        else:
-                            nxt = logits.argmax(-1)
-                        if seen is not None:
-                            seen[torch.arange(3, device=self.dev), nxt] = True
-                        for r in range(3):
-                            if done[r]:
-                                continue
-                            t = int(nxt[r])
-                            if t == eos:
-                                done[r] = True
-                                continue
-                            out_ids[r].append(t)
-                            text = self.tok.decode(out_ids[r], skip_special_tokens=True)
-                            if not text.endswith("\ufffd"):
-                                yield r, text[len(sent[r]):]
-                                sent[r] = text
-                        if all(done):
-                            break
-                        mask = torch.cat([mask, torch.ones_like(mask[:, :1])], -1)
-                        pos = pos[:, -1:] + 1
+            entries = [self._push_entry(layer, n, dose, mode, (1, 0, -1)) for layer, n, dose, mode in pushes]
+            ctrl = self._make_controller(entries, site=site, norm_preserve=norm_preserve, scope=scope, gate=gate)
+            yield from self._generate_rows_locked(ctrl, rows_messages, max_new, cancel, temperature,
+                                                  repetition_penalty, seed, min_p, monitor, on_monitor)
+
+    def generate_stream(self, messages, max_new=200, cancel=None, temperature=0.0, repetition_penalty=1.0,
+                        seed=0, min_p=0.0, monitor=None, on_monitor=None):
+        """Generate one conversation, optionally reporting live activation-sequence matches.
+
+        Activations are attached to generated token ``position`` when that token is fed back into the model.  Thus a
+        match is reported before the following token is sampled.  The text stream remains ``(0, delta)`` followed by
+        ``(None, None)``; matches go only to ``on_monitor``.
+        """
+        self.ensure_loaded()
+        with self.lock:
+            yield from self._generate_rows_locked(None, [messages], max_new, cancel, temperature,
+                                                  repetition_penalty, seed, min_p, monitor, on_monitor)
+
+    def _generate_rows_locked(self, push, rows_messages, max_new, cancel, temperature, repetition_penalty,
+                              seed, min_p, monitor, on_monitor):
+        """Shared batched decoder. The model lock is held by the caller."""
+        if cancel is not None and cancel.is_set():
+            yield None, None
+            return
+        B = len(rows_messages)
+        if B < 1:
+            raise ValueError("generation needs at least one row")
+        seqs = [self.messages_ids(m) for m in rows_messages]
+        T = max(map(len, seqs))
+        pad = self.tok.pad_token_id if self.tok.pad_token_id is not None else 0
+        ids = torch.tensor([[pad] * (T - len(q)) + q for q in seqs], device=self.dev)
+        mask = torch.tensor([[0] * (T - len(q)) + [1] * len(q) for q in seqs], device=self.dev)
+        pos = (mask.cumsum(-1) - 1).clamp(min=0)
+        eos = self.tok.convert_tokens_to_ids("<|im_end|>")
+        done, out_ids, sent = [False] * B, [[] for _ in range(B)], [""] * B
+        gens = [torch.Generator().manual_seed(int(seed)) for _ in range(B)]
+        seen = None
+        watcher = None
+        if monitor is not None:
+            watcher = ActivationSequenceMonitor(
+                monitor, B, self.dev, len(self.lm.layers), self.lm.layers[0].mlp.down_proj.in_features)
+        if repetition_penalty != 1.0:
+            seen = torch.zeros(B, self.model.lm_head.out_features, dtype=torch.bool, device=self.dev)
+            for r, q in enumerate(seqs):
+                seen[r, torch.tensor(q, device=self.dev)] = True
+
+        def report_matches():
+            if watcher is not None:
+                for event in watcher.flush():
+                    if on_monitor is not None:
+                        on_monitor(event)
+
+        if isinstance(push, SteeringController):
+            self._steer = push
+            self._push = None
+            push.reset_state()
+        elif push:
+            self._steer = self._make_controller(push)
+            self._push = None
+        else:
+            self._steer = None
+            self._push = None
+        try:
+            with torch.inference_mode():
+                out = self.model(input_ids=ids, attention_mask=mask, position_ids=pos, use_cache=True,
+                                 logits_to_keep=1)
+                if self._steer is not None:
+                    self._steer.step_finished()
+                for _ in range(max_new):
+                    if cancel is not None and cancel.is_set():
+                        break
+                    logits = out.logits[:, -1].float()
+                    if seen is not None:
+                        pen = torch.where(logits > 0, logits / repetition_penalty, logits * repetition_penalty)
+                        logits = torch.where(seen, pen, logits)
+                    if temperature > 0:
+                        probs = torch.softmax(logits / temperature, -1)
+                        if min_p > 0:
+                            probs = torch.where(probs >= min_p * probs.max(-1, keepdim=True).values, probs, 0.0)
+                            probs = probs / probs.sum(-1, keepdim=True)
+                        probs = probs.cpu()
+                        nxt = torch.cat([torch.multinomial(probs[r], 1, generator=gens[r]) for r in range(B)]).to(self.dev)
+                    else:
+                        nxt = logits.argmax(-1)
+                    if seen is not None:
+                        seen[torch.arange(B, device=self.dev), nxt] = True
+
+                    # Reading sampled ids is already the decode loop's device synchronization.  Flush the previous
+                    # token's tiny match flag afterwards, so monitoring adds no extra per-token synchronization.
+                    nxt_cpu = nxt.tolist()
+                    report_matches()
+                    for r, t in enumerate(nxt_cpu):
+                        if done[r]:
+                            continue
+                        if t == eos:
+                            done[r] = True
+                            continue
+                        out_ids[r].append(t)
+                        text = self.tok.decode(out_ids[r], skip_special_tokens=True)
+                        if not text.endswith("\ufffd"):
+                            yield r, text[len(sent[r]):]
+                            sent[r] = text
+                    if all(done):
+                        break
+
+                    active = [not x for x in done]
+                    if watcher is not None:
+                        watcher.set_active(active)
+                    mask = torch.cat([mask, torch.ones_like(mask[:, :1])], -1)
+                    pos = pos[:, -1:] + 1
+                    self._monitor = watcher
+                    try:
                         out = self.model(input_ids=nxt[:, None], attention_mask=mask, position_ids=pos,
                                          past_key_values=out.past_key_values, use_cache=True, logits_to_keep=1)
-            finally:
-                self._push = None
+                    finally:
+                        self._monitor = None
+                    if self._steer is not None:
+                        self._steer.step_finished()
+                    if watcher is not None:
+                        positions = [len(out_ids[r]) - 1 if active[r] else None for r in range(B)]
+                        pieces = [self.tok.decode([nxt_cpu[r]]) if active[r] else "" for r in range(B)]
+                        watcher.advance(nxt_cpu, positions, pieces)
+                report_matches()  # final token has no following sampling sync; synchronize once at request end
+        finally:
+            self._monitor = None
+            self._push = None
+            self._steer = None
         yield None, None
 
     def token_units(self, ids):
@@ -682,9 +844,9 @@ class Runtime:
 
     # ---------- reading ----------
     def _push_entry(self, layer, n, dose, mode, rows):
-        """One neuron's push for the down_proj hook, per batch row: rows holds +1 (pushed), 0 (left alone) or -1
-        (pushed the other way). add doses are in units of the layer's median residual norm along the neuron's down
-        column; mul doses multiply the activation (left alone = x1, the other way = x -dose)."""
+        """One neuron's push for the steering controller, per batch row: rows holds +1 (pushed), 0 (left alone) or -1
+        (pushed the other way). add/clamp doses are in units of the layer's median residual norm along the neuron's
+        down column; mul doses multiply the activation (left alone = x1, the other way = x -dose)."""
         if n is None and mode != "mul":
             raise ValueError("a whole-layer MLP push must be mode 'mul' (e.g. dose 0 to ablate)")
         if mode == "mul":
@@ -694,7 +856,18 @@ class Runtime:
             vals = [r * dose * unit for r in rows]
         return (layer, n, mode, torch.tensor(vals, device=self.dev))
 
-    def read(self, layer, n, text, chat=True, pushes=None, heads=None):
+    def _make_controller(self, entries, site="output", norm_preserve=False, scope="all", gate=None):
+        if not entries:
+            return None
+        cols = {}
+        if site == "output":
+            for layer, n, _, _ in entries:
+                if n is not None and (layer, n) not in cols:
+                    cols[(layer, n)] = self.down_col(layer, n)
+        return SteeringController(entries, cols=cols, site=site, norm_preserve=norm_preserve, scope=scope, gate=gate)
+
+    def read(self, layer, n, text, chat=True, pushes=None, heads=None,
+             site="output", norm_preserve=False, scope="all", gate=None):
         """Per-token activation of neuron n at `layer` on `text` (as a user turn when chat=True), optionally with other
         neurons pushed at the same time: pushes = [(layer, n, dose, mode)], the same units as steering (n None = the
         layer's whole MLP, mul only), and attention heads scaled: heads = [(layer, head, scale)], head None = all heads,
@@ -706,14 +879,18 @@ class Runtime:
                 ids = self.chat_ids(text)
             else:
                 ids = self.tok(text).input_ids
+            entries = [self._push_entry(pl, pn, d, m, (1,)) for pl, pn, d, m in pushes or []]
+            ctrl = self._make_controller(entries, site=site, norm_preserve=norm_preserve, scope=scope, gate=gate)
             self._read = (layer, n)
-            self._push = [self._push_entry(pl, pn, d, m, (1,)) for pl, pn, d, m in pushes or []] or None
+            self._steer = ctrl
+            self._push = None
             self._heads = list(heads) or None if heads else None
             try:
                 with torch.inference_mode():
                     self.lm(input_ids=torch.tensor([ids], device=self.dev), use_cache=False)
             finally:
                 self._read = None
+                self._steer = None
                 self._push = None
                 self._heads = None
             act = self._seen.pop("act").tolist()
@@ -723,7 +900,8 @@ class Runtime:
             units.append({"text": text, "act": max(vals, key=abs), "pieces": vals})
         return {"units": units}
 
-    def next_logprobs(self, text, chat=True, prefix="", pushes=None, heads=None):
+    def next_logprobs(self, text, chat=True, prefix="", pushes=None, heads=None,
+                      site="output", norm_preserve=False, scope="all", gate=None):
         """Log-probabilities of the next token after `text` (as a user turn when chat=True, so the next token opens the
         reply) followed by `prefix`, as a [vocab] tensor. With pushes / heads (same units as read()) it also returns
         the same distribution under that intervention: (base, intervened or None)."""
@@ -732,21 +910,24 @@ class Runtime:
         if prefix:
             ids = ids + self.tok(prefix, add_special_tokens=False).input_ids
 
-        def run(push, hd):
+        def run(ctrl, hd):
             with self.lock:
-                self._push, self._heads = push, hd
+                self._steer, self._push, self._heads = ctrl, None, hd
+                if ctrl is not None:
+                    ctrl.reset_state()
                 try:
                     with torch.inference_mode():
                         out = self.model(input_ids=torch.tensor([ids], device=self.dev), use_cache=False, logits_to_keep=1)
                 finally:
-                    self._push = self._heads = None
+                    self._steer = self._push = self._heads = None
                 return torch.log_softmax(out.logits[0, -1].float(), -1).cpu()
 
         base = run(None, None)
         if not pushes and not heads:
             return base, None
-        push = [self._push_entry(pl, pn, d, m, (1,)) for pl, pn, d, m in pushes or []] or None
-        return base, run(push, list(heads) if heads else None)
+        entries = [self._push_entry(pl, pn, d, m, (1,)) for pl, pn, d, m in pushes or []]
+        ctrl = self._make_controller(entries, site=site, norm_preserve=norm_preserve, scope=scope, gate=gate)
+        return base, run(ctrl, list(heads) if heads else None)
 
     def con_index(self):
         """Precomputed connections (build_connections.py), loaded once."""
@@ -953,7 +1134,7 @@ class Runtime:
                     c["lens"] = [v[t] for t in idx["up"][c["layer"], c["n"], :lens_k]]
                     c["lens_neg"] = [v[t] for t in idx["down"][c["layer"], c["n"], :lens_k]]
             elif every and lens_k:
-                D = torch.stack([self.lm.layers[c["layer"]].mlp.down_proj.weight[:, c["n"]] for c in every])
+                D = torch.stack([self.lm.layers[c["layer"]].mlp.down_proj.weight[:, c["n"]].clone() for c in every])
                 logits = self.model.lm_head(self.lm.norm(D[:, None]))[:, 0].float()
                 ids, ids_neg = logits.topk(lens_k).indices.tolist(), (-logits).topk(lens_k).indices.tolist()
                 for c, row, row_neg in zip(every, ids, ids_neg):
@@ -995,7 +1176,7 @@ class Runtime:
                 self._vocab = json.load(open(path))
             else:
                 if self.tok is None:
-                    self.tok = AutoTokenizer.from_pretrained(MODEL)
+                    self.tok = AutoTokenizer.from_pretrained(MODEL, revision=MODEL_REVISION, local_files_only=True)
                 self._vocab = [self.tok.decode([i]) for i in range(len(self.tok))]
                 json.dump(self._vocab, open(path, "w"))
         return self._vocab
@@ -1042,25 +1223,43 @@ class Runtime:
             finally:
                 self._capture_all, self._capture_from = None, 0
 
-    def build_act_scale(self, path, tokens=10000, seq=512, seed=0):
-        """Each neuron's largest positive and most negative activation over web text (positions >= 1)."""
-        from datasets import load_dataset
+    def build_act_scale(self, path, tokens=10000, seq=512):
+        """Activation extremes over an explicitly supplied local UTF-8 corpus (positions >= 1)."""
+        corpus = os.environ.get("EXPLORER_CALIBRATION_FILE")
+        if not corpus:
+            raise RuntimeError("No activation calibration cache. Set EXPLORER_CALIBRATION_FILE to a local UTF-8 "
+                               "text corpus and restart; automatic dataset downloads are disabled.")
+        if tokens < 2 or seq < 2:
+            raise ValueError("Calibration needs at least two tokens per chunk")
         self.ensure_loaded()
         L, N = len(self.lm.layers), self.lm.layers[0].mlp.down_proj.in_features
         pos, neg = np.zeros((L, N), np.float32), np.zeros((L, N), np.float32)
         buf, seen = [], 0
-        for d in load_dataset("HuggingFaceFW/fineweb-edu", "sample-10BT", split="train", streaming=True).shuffle(seed=seed):
-            buf += self.tok(d["text"], add_special_tokens=False).input_ids + [self.tok.eos_token_id]
-            while len(buf) >= seq and seen < tokens:
-                chunk, buf = buf[:seq], buf[seq:]
-                self.status = f"measuring neuron ranges {seen // 1000}k/{tokens // 1000}k tokens"
-                acts = self.all_activations(chunk, skip_first=True)
-                for l, (mx, _, mn, _) in acts.items():
-                    pos[l] = np.maximum(pos[l], mx.numpy()); neg[l] = np.minimum(neg[l], mn.numpy())
-                seen += seq
-            if seen >= tokens:
-                break
-        np.savez(path, pos=pos, neg=neg, tokens=seen)
+        def measure(chunk):
+            nonlocal seen
+            if len(chunk) < 2:
+                return
+            self.status = f"measuring neuron ranges {seen}/{tokens} tokens"
+            acts = self.all_activations(chunk, skip_first=True)
+            for l, (mx, _, mn, _) in acts.items():
+                pos[l] = np.maximum(pos[l], mx.numpy()); neg[l] = np.minimum(neg[l], mn.numpy())
+            seen += len(chunk)
+
+        with open(corpus, encoding="utf-8") as source:
+            for line in source:
+                buf += self.tok(line, add_special_tokens=False).input_ids
+                while len(buf) >= seq and seen < tokens:
+                    size = min(seq, tokens - seen)
+                    chunk, buf = buf[:size], buf[size:]
+                    if size < 2:
+                        break
+                    measure(chunk)
+                if tokens - seen < 2:
+                    break
+        measure(buf[:min(seq, tokens - seen)])
+        if not seen:
+            raise ValueError(f"Calibration corpus has fewer than two tokens: {corpus}")
+        np.savez(path, pos=pos, neg=neg, tokens=seen, source=os.path.abspath(corpus))
         self.status = "ready"
         return path
 

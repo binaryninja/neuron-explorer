@@ -14,6 +14,8 @@ import argparse
 import json
 import os
 
+import config  # noqa: F401 — establish offline policy before importing Hugging Face
+
 import numpy as np
 import torch
 from transformers import AutoConfig, AutoModelForCausalLM
@@ -29,8 +31,8 @@ ap.add_argument("--out", default=os.path.join(CACHE, "s_index.npz"))
 a = ap.parse_args()
 dev = torch.device("cuda" if torch.cuda.is_available() else "mps")
 
-cfg = AutoConfig.from_pretrained(a.model).get_text_config()
-model = AutoModelForCausalLM.from_pretrained(a.model, config=cfg, dtype=torch.bfloat16).to(dev).eval()
+cfg = AutoConfig.from_pretrained(a.model, local_files_only=True).get_text_config()
+model = AutoModelForCausalLM.from_pretrained(a.model, local_files_only=True, config=cfg, dtype=torch.bfloat16).to(dev).eval()
 lm = model.model
 E = lm.embed_tokens.weight.detach().float()
 excl = torch.zeros(E.shape[0], dtype=torch.bool, device=dev)

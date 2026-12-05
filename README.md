@@ -5,10 +5,140 @@ rollout is kept, and the explorer lays the results out over a 3D view of the mod
 
 ![neuron explorer](explorer.png)
 
+## Neural Diff Forensics
+
+[Implementation plan](docs/specs/implementation-plan.md) · [Specification suite](docs/specs/zero-cool-mini-neural-forensics.md)
+
 ## Explorer
 
+### Qwen3.8-27B on an RTX 5090
+
+    ./run-qwen38.sh                         # http://localhost:8791
+
+This launcher uses `nvidia/Qwen3.8-27B-NVFP4`, pinned to revision
+`482ca0f3832238542f8f5295dde86b5f22711d80`. It uses the installed `nvfp4` dependency extra
+and loads cached mixed NVFP4/FP8 weights with native FlashInfer kernels on
+SM120/121 Blackwell GPUs. The token embedding table lives in system RAM; packed
+weights and scales use approximately 17.5 GiB of GPU memory, plus working memory.
+Startup is offline: missing files cause an error instead of a download. Live
+analysis is limited to 256 tokens by default. On a new machine, install dependencies
+and obtain the weights explicitly before starting (these setup commands use the network):
+
+    uv sync --extra nvfp4
+    HF_HUB_DISABLE_TELEMETRY=1 .venv/bin/hf download nvidia/Qwen3.8-27B-NVFP4 --revision 482ca0f3832238542f8f5295dde86b5f22711d80
+
+The checkpoint is approximately 21 GB. Existing model and analysis caches are reused.
+
+The 64-layer model has 17,408 MLP neurons per layer. Its generated caches, names,
+stats and sweep runs are isolated from the bundled 4B artifacts. Live steering,
+activations, logit lenses and direct connections use this checkpoint's weights.
+The bundled 4B sweep rollouts, fitted R/J++/S lenses, FineFineWeb examples and
+precomputed connection cones do not apply to this model; those views need new
+model-specific datasets. Full connection cones stay empty until built.
+
+Restart with the same launcher to reuse the caches. `PORT` changes the port;
+`EXPLORER_MAX_INFER_TOKENS`, `EXPLORER_CALIBRATION_TOKENS` (first calibration only)
+and `EXPLORER_LENS_CHUNK` control analysis memory and indexing. The default
+calibration budget is 4,096 tokens. When there is no activation calibration cache,
+set `EXPLORER_CALIBRATION_FILE=/absolute/path/to/corpus.txt` to an existing UTF-8
+text corpus. No dataset is fetched automatically. The measured token count and
+source path are saved with new calibration caches; existing calibrations remain usable.
+Checks: `.venv/bin/python -m unittest discover -s tests -v`.
+
+### Live activation-sequence monitoring
+
+`POST /api/monitor` generates one unsteered reply while matching an ordered sequence of exact MLP activations at the
+input of each layer's `down_proj`. The hook retains only the currently expected neuron scalar (plus the first step when
+needed for overlap), performs no copy or synchronization, then advances the compact matcher after sampling's existing
+device synchronization. A normal text event is `{row: 0, t: "..."}` and a match event is
+`{row: 0, monitor: {position, token_id, token, values}}`; `{row: null}` ends the SSE stream.
+
+```json
+{
+  "prompt": "Count upward from one.",
+  "monitor": {
+    "steps": [
+      {"layer": 20, "n": 123, "sign": "+", "threshold": 4.5},
+      {"layer": 31, "n": 456, "sign": "-", "threshold": 2.0}
+    ],
+    "max_gap": 1
+  },
+  "max_new": 100
+}
+```
+
+Each step is evaluated on a processed generated token. `+` means activation ≥ the absolute threshold, `-` means
+activation ≤ its negative, and `max_gap` permits that many non-matching tokens between steps. Position zero is the first
+generated token when it is fed back into the model, so its match arrives before the following token is sampled. The same
+monitor object is optional on `/api/steer` (one state per up/baseline/down row), and the local agent has a `monitor` tool.
+Up to 64 steps are accepted. Benchmark on CUDA with `sweep/bench_monitor.py`.
+
+### Network behavior
+
+The explorer serves Three.js and its addons from `explorer/static/vendor/three/`;
+opening the page does not fetch JavaScript from a CDN. The vendored version is
+0.169.0, with its MIT license and archive integrity recorded alongside the files.
+
+The server and explorer cache builders enforce Hugging Face offline mode and disable
+telemetry before importing its libraries. Model, tokenizer and weight lookups use
+`local_files_only=True`; FlashInfer kernel downloads are also disabled. The Qwen
+launcher runs the existing virtual environment directly, without a package sync.
+Community search, publishing and automatic readout uploads to neuronary.org have
+been removed from both agents' tools and prompts; no neuronary credentials are read.
+
+**Ask Claude and Codex still contact their respective model providers when used**,
+including the conversation and tool results. They retain their shell and file tools;
+this change is not a network sandbox for those agents. Explicit installation,
+download and research/sweep scripts may still use the network when you run them.
+
+### Weight Lab
+
+Open **weight lab** in the explorer's header, or visit `http://localhost:8791/weights.html`.
+The header link carries the currently selected neuron into the lab.
+
+1. **Inspect a vector.** Select a layer, neuron and projection: `down` is the column that writes the
+   neuron's activation into the residual stream; `gate` and `up` are the rows that read the residual.
+   The histogram, vector plot, norm, sparsity and largest dimensions describe the actual decoded parameters.
+2. **Examine a connection.** Compare a writer in an earlier layer with a later reader. Signed gate/up
+   dot products and cosines include the reader's learned RMSNorm gain. The comparison updates for staged edits.
+   These are structural alignments; context-dependent normalization, SiLU, attention and intervening layers
+   can change the actual influence. Use the existing connection map to explore candidate neighbors.
+3. **Stage reversible changes.** Scale up to eight vectors: `1` is an exact no-op control, `0` removes
+   the decoded vector's contribution and `-1` reverses it. Edits apply only during the paired experiment.
+   The original checkpoint, existing steering sessions and cached baseline analyses remain unchanged.
+4. **Evaluate a prompt suite.** Run up to eight short texts, including a target example and controls.
+   The same input tokens are evaluated with original and edited weights. Inspect the layer-by-token
+   residual-change heatmap, changed neurons, token likelihood differences and next-token probability shifts.
+   Optional independent greedy continuations illustrate behavior. Long inputs are rejected instead of truncated.
+5. **Save and reproduce.** Results are saved automatically in the active model's `cache/.../experiments/`
+   directory, with inputs, token IDs, edit settings, model revision and software/source fingerprints.
+   History survives restarts. Export JSON to keep or share an experiment; importing JSON restores its settings.
+
+For NVFP4/FP8, weight changes use a floating-point linear correction over the original packed computation.
+They do **not** produce a newly quantized checkpoint. Input quantization and rounding mean a zero scale can
+retain a small quantization difference; it is not guaranteed to be exact neuron ablation. Dense projections
+match the specified edited matrix up to floating-point rounding. Temporary hooks are removed on success,
+failure and cancellation. Only one experiment executes at a time, with at most four running/queued jobs.
+
+NLL is the mean negative log probability of input tokens after the first (nats; lower is better).
+KL is `KL(baseline || edited)` across the entire next-token vocabulary after each input token.
+Their positions differ: the likelihood displayed on token *i* comes from prefix *i − 1*, while its KL
+describes the prediction after *i*. Raw text is preferable for NLL; chat mode includes template tokens.
+Residual impact is `RMS(edited − baseline) / RMS(baseline)` for each layer and token. A large change is
+an effect size, not evidence of a useful or interpretable behavioral improvement.
+
+The same workflow is available to the local agent through `weight_inspect`, `weight_connection`,
+`weight_evaluate`, `weight_job`, `weight_cancel` and `weight_history`. The evaluation API returns a
+job ID (`POST /api/weights/evaluate`); poll `GET /api/weights/jobs/{id}` for the saved result.
+Research regression checks run without a GPU: `.venv/bin/python -m unittest discover -s tests -p 'test_weight*.py' -v`.
+UI logic and chart checks run with `node tests/test_weight_ui.mjs`; these exercise DOM references, input validation,
+result snapshots, provenance, interrupted jobs, chart coordinates and neuron drilldown without a browser.
+
+### Original Qwen3.5-4B setup
+
     uv sync
-    uv run python explorer/server.py        # http://localhost:8791
+    HF_HUB_DISABLE_TELEMETRY=1 .venv/bin/hf download Qwen/Qwen3.5-4B
+    .venv/bin/python explorer/server.py     # http://localhost:8791
 
 Reads sweep runs from `runs/` and per-layer stats from `stats/`, both produced by the sweep below; the caches in
 `explorer/cache/` ship with the repo. Loads Qwen3.5-4B locally (MPS, CUDA or CPU) for live

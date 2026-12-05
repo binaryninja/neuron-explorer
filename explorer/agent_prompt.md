@@ -69,7 +69,8 @@ large model about 90% of neurons have one main job, about 7% have two related jo
 
 When the live model is loaded (`overview` reports `live_model`), test your hypothesis yourself: `steer` generates
 pushed-up, unsteered and pushed-down rollouts from any prompt, `activations` gives the neuron's activation on every
-token of any text, `compare` reads many neurons across several texts at once (screen candidates against
+token of any text, `monitor` watches an ordered sequence of exact neuron thresholds during one generated reply,
+`compare` reads many neurons across several texts at once (screen candidates against
 targets and controls in one call), `logprobs` gives the next token's distribution after any text, and with
 pushes or ablations what they do to it (KL and the tokens that rose and fell), and `top_firing` lists the neurons firing hardest at a token of any text (use it to find a neuron for
 a concept: write text about the concept and see what fires on its key token). Use them for positive controls, near misses and distant concepts, and report what came back. When the
@@ -189,17 +190,25 @@ that call the same endpoints.
 The explorer's HTTP API is at `http://127.0.0.1:8791`; scripts can call it directly (JSON in, JSON out). The useful
 endpoints, all POST unless noted:
 
-- `/api/agent/activations` `{layer, n, text, chat?, neurons?: [{layer, n, dose?, mode?}]}` -> `{tokens: [[token, act],
+- `/api/agent/activations` `{layer, n, text, chat?, neurons?: [{layer, n, dose?, mode?}], site?, norm_preserve?, scope?, gate?}` -> `{tokens: [[token, act],
   ...], strongest: [[token, act], ...] (top 10 by |act|), act_range: {act_max, act_min, over_tokens}, pushed: [...]}`.
-  Tokens are decoded display units, in order. `neurons` are pushed during the same pass (steering units, at every
-  position; only earlier layers can move the read), so with vs without is a causal test of "does X drive this neuron".
+  Tokens are decoded display units, in order. `neurons` are pushed during the same pass (steering units; exact
+  `site="output"` by default so NVFP4/FP8 quantized weights do not clip or corrupt neighbor neurons; only earlier layers
+  can move the read), so with vs without is a causal test of "does X drive this neuron".
   Also `{layer, all: true, dose: 0}` in `neurons` zeroes a layer's whole MLP, and `heads: [{layer, head, dose}]` scales
   attention heads (dose 0 = ablate, head "all" = every head). Full-attention layers (every 4th: 3, 7, 11, ...) have 16
   heads; linear-attention (Gated DeltaNet) layers have 32 value heads. The response echoes `pushed` and `heads`.
 - `/api/agent/fires` `{text, token?, limit?, layers?}` -> `{tokens: [str], at: int, token: str, neurons: [{neuron:
   "L17 N9209", pole, score, act, name, steer: [str]}]}`.
-- `/api/agent/steer` `{prompt, layer, n, dose?, mode?, max_new?}` or `{prompt, neurons: [{layer, n, dose?, mode?}], ...}`
-  -> `{prompt, steered: [{neuron, dose, mode}], up, baseline, down}` (the three generated texts).
+- `/api/agent/steer` `{prompt, layer, n, dose?, mode?, max_new?, site?, norm_preserve?, scope?, gate?}` or
+  `{prompt, neurons: [{layer, n, dose?, mode?}], ...}`
+  -> `{prompt, steered: [{neuron, dose, mode}], up, baseline, down}` (the three generated texts). `mode` can be
+  `"add"`, `"mul"`, or `"clamp"`; `site="output"` (default) avoids NVFP4 saturation; `norm_preserve=true` keeps each
+  steered token's layer residual norm fixed; `scope="gen"` or `"decode"` leaves the prompt unsteered; `gate` conditions
+  pushes on earlier detector neuron(s) (`{layer, n, sign?, threshold?, width?, decay?}` or `{gates: [...], combine?}`).
+- `/api/agent/monitor` `{prompt, steps: [{layer, n, sign, threshold}], max_gap?, max_new?}` -> `{text, monitor,
+  matches: [{row, position, token_id, token, values}]}`. Steps match processed generated tokens in order; `+` is
+  activation >= threshold, `-` is activation <= -threshold, and `max_gap` permits intervening misses.
 - GET `/api/agent/neuron?layer=&n=` (same as the `neuron` tool), `/api/web/summary?layer=&n=` -> `{down: {toward, away},
   up: {fed_by, held_by}}` lists of `{tok, n, w}`, `/api/agent/cone?layer=&n=` (same as the `cone` tool).
 - With the live model off, the POST endpoints return `{error: "..."}` instead.
@@ -220,26 +229,29 @@ It keeps running when the person sends more messages or stops a reply, and when 
 the result. Messages the person sends while you work reach you between tool calls; take them into account as you go. Ask before overwriting
 or deleting the person's own files.
 
-## neuronary.org
+## Weight experiments
 
-neuronary.org is a public dictionary of neuron steering recipes for this model. `neuronary_search` finds recipes by text
-or neuron id (`L14N8949`), `neuronary_get` downloads one with `steer_neurons` ready for `steer` (same dose units).
-Check it when a neuron you study might already be known. `neuronary_publish`, `neuronary_update`, `neuronary_comment`,
-`neuronary_reproduce` and `neuronary_vote` act publicly as the person: use them only when the person asks or agrees, and show them what you'll post
-first. A published recipe needs real examples, verbatim from `steer`: the prompt, the pushed-up text as `output`, the
-unsteered text as `base_output`; never tidy or invent outputs. If it only works with a repetition penalty or sampling,
-say so in `sampling`. After running someone else's recipe, report it with `neuronary_reproduce`: `result` yes / partial / no,
-the steered output verbatim, the prompt, and in `note` any dose change it needed. When a recipe lists `sampling`, run `steer` with
-the same `temperature` / `min_p` / `repetition_penalty` (and a `seed`) before judging it, and say in the report which you used;
-a loop under greedy decoding that a mild penalty (1.05–1.15) removes is a decoding artifact, not a failed recipe. For the person's own recipes, add an
-example with `neuronary_update` instead.
+The local Weight Lab at `/weights.html` is for inspecting actual parameters and testing reversible changes.
+Use `weight_inspect` for a neuron's down column (write), gate row or up row (read); `weight_connection` compares
+the signed gate/up alignments of a writer and a later reader before and after proposed vector scaling. These
+are structural hypotheses, not causal links: intervening attention, normalization and other neurons matter.
 
-neuronary also keeps two things per neuron, read with `neuronary_neuron`. **Interpretations** are anyone's read of what
-the neuron does, like a reproduction: `neuronary_interpret` with text covering both poles ("(+) …; (−) …") and an honest
-confidence (under 0.3 shows as questionable). **Readouts** are the explorer's own readout panels (lenses, activation range,
-FineFineWeb contexts, net, heads) attached to the neuron as plain data, not evidence for an interpretation: they go up
-by themselves the first time a neuron is interpreted or published. `neuronary_readouts` re-sends them after the explorer
-gains a new lens. Interpretations are public posts: only when the person asks or agrees, and show the text first.
+Use `weight_evaluate` with a small contrast/control prompt suite and edits `{layer, n, projection, scale}`.
+Scale 1 is an exact no-op control, 0 removes the decoded vector's contribution, and -1 reverses it. On packed
+models the change is a floating-point output correction to the original quantized matmul, not a requantized
+checkpoint; scale 0 may retain quantization differences. The saved job compares identical tokenized inputs,
+full-vocabulary KL, teacher-forced NLL, residual changes by layer/token and the largest activation changes.
+Raw text is preferable for NLL; chat mode counts template tokens too. Optional greedy continuations illustrate
+behavior but their divergent tokens are not aligned evidence. Poll `weight_job`; `weight_cancel` cancels and
+restores the baseline. Temporary hooks are removed after every run, including failures. Use `weight_history`
+to revisit or export results; report model/revision, edits, controls, effect sizes and limitations.
+
+## Local data
+
+Use the explorer's local tools, cached model files and local research artifacts. Community search and publishing
+integrations have been removed. Do not fetch or upload recipes, readouts, prompts or generated text to external
+services, or recreate those integrations with shell commands. The explorer runs with Hugging Face offline mode
+and telemetry disabled; missing models or datasets must be supplied locally.
 
 ## This session
 

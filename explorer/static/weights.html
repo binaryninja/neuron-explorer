@@ -1,0 +1,96 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Weight Lab · Neuron Explorer</title>
+  <link rel="stylesheet" href="/weights.css?v=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%23101318'/%3E%3Cpath d='M3 11 6 5l4 6 3-6' fill='none' stroke='%237fe0c5' stroke-width='2'/%3E%3C/svg%3E">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Return to the neuron map"><span class="brand-mark" aria-hidden="true">∿</span> neuron explorer</a>
+    <span class="topbar-divider"></span><span class="workspace-name">Weight lab</span>
+    <div class="model-state"><span id="model-name">Connecting to local model…</span><span id="model-status" class="status-pill">checking</span></div>
+  </header>
+  <main>
+    <div class="page-heading">
+      <div><p class="eyebrow">WEIGHTS → CONNECTIONS → BEHAVIOR</p><h1>Make a change. Trace its effect.</h1><p class="intro">Inspect a neuron's weights, stage a reversible edit, then compare the model on the same inputs.</p></div>
+      <div class="heading-actions"><button id="import-button" class="secondary">Import settings</button><input id="import-file" type="file" accept="application/json,.json" hidden><a class="button secondary" href="/">Open neuron map ↗</a></div>
+    </div>
+    <div id="global-message" class="notice" role="status" hidden></div>
+
+    <section id="inspect-section" class="panel" aria-labelledby="inspect-heading">
+      <div class="section-heading"><div><span class="step">01</span><h2 id="inspect-heading">Inspect a weight vector</h2></div><span id="weight-format" class="tag">model weights</span></div>
+      <div class="inspect-layout">
+        <div class="inspector-controls">
+          <form id="inspect-form">
+            <div class="fields"><label>Layer<input id="inspect-layer" type="number" min="0" step="1" value="0" required></label><label>Neuron<input id="inspect-neuron" type="number" min="0" step="1" value="100" required></label></div>
+            <label>Projection<select id="inspect-projection"><option value="down">down · writes to the residual</option><option value="gate">gate · controls the activation</option><option value="up">up · reads the residual</option></select></label>
+            <button type="submit" id="inspect-button" class="primary full">Inspect weights</button>
+          </form>
+          <p id="vector-description" class="note">A down column writes one neuron's activation into the residual stream. Gate and up rows read from it.</p>
+          <div id="weight-stats" class="stats-grid" aria-live="polite"><div class="empty small">Choose a vector to see its range, norm, and distribution.</div></div>
+          <div class="stage-control"><label>Scale this vector<input id="stage-scale" type="number" min="-3" max="3" step="0.1" value="0"></label><button id="stage-button" class="secondary">Add edit</button></div>
+          <div class="presets" aria-label="Weight scale presets"><button data-scale="0">0 · zero scale</button><button data-scale="1">1 · unchanged</button><button data-scale="-1">−1 · reverse</button></div>
+          <p id="inspect-message" class="inline-message" role="status"></p>
+        </div>
+        <div class="weight-charts">
+          <div class="chart-heading"><h3>Weight distribution</h3><span id="histogram-caption" class="muted">All dimensions</span></div><div id="histogram" class="chart-frame"><div class="empty">The distribution will appear here.</div></div>
+          <div class="chart-heading"><h3>Across residual dimensions</h3><span class="muted">Sampled coordinates</span></div><div id="vector-chart" class="chart-frame short"><div class="empty">Signed weight values by coordinate.</div></div>
+          <details class="top-dimensions"><summary>Largest absolute weights <span class="muted">coordinate · value</span></summary><div id="top-dimensions" class="dimension-list"></div></details>
+        </div>
+      </div>
+    </section>
+
+    <section id="connection-section" class="panel" aria-labelledby="connection-heading">
+      <div class="section-heading"><div><span class="step">02</span><h2 id="connection-heading">Examine a direct connection</h2></div><span class="tag">weight geometry</span></div>
+      <div class="connection-layout">
+        <form id="connection-form">
+          <div class="source-target">
+            <fieldset><legend>Source · writes</legend><div class="fields"><label>Layer<input id="source-layer" type="number" min="0" step="1" value="0" required></label><label>Neuron<input id="source-neuron" type="number" min="0" step="1" value="100" required></label></div><button id="use-source" class="text-button" type="button">Use inspected neuron</button></fieldset>
+            <span class="direction-arrow" aria-hidden="true">→</span>
+            <fieldset><legend>Target · reads</legend><div class="fields"><label>Layer<input id="target-layer" type="number" min="1" step="1" value="1" required></label><label>Neuron<input id="target-neuron" type="number" min="0" step="1" value="100" required></label></div><button id="use-target" class="text-button" type="button">Use inspected neuron</button></fieldset>
+          </div>
+          <div class="button-row"><button id="connection-button" type="submit" class="secondary">Compare connection</button><button id="find-connections" type="button" class="text-button">Find strongest links</button></div>
+          <p class="note">Signed gate and up dot products include the target's RMSNorm gain. They describe the direct residual path; attention, normalization by the input, and intervening layers can change the actual effect.</p>
+          <p id="connection-message" class="inline-message" role="status"></p>
+          <div id="connection-candidates" class="candidate-list"></div>
+        </form>
+        <div><div id="connection-diagram" class="connection-diagram"><div class="empty">Compare a source neuron with a later target to see how staged edits change their alignment.</div></div><div id="connection-values"></div><p id="connection-note" class="note"></p></div>
+      </div>
+    </section>
+
+    <section id="experiment-section" class="panel" aria-labelledby="experiment-heading">
+      <div class="section-heading"><div><span class="step">03</span><h2 id="experiment-heading">Evaluate the intervention</h2></div><span class="tag">paired comparison</span></div>
+      <div class="experiment-layout">
+        <div class="edit-pane"><div class="chart-heading"><h3>Staged weight edits <span id="edit-count" class="count">0 / 8</span></h3><button id="clear-edits" class="text-button">Clear</button></div><div id="edits-list" class="edits-list"></div><p class="note">Each scale targets one full row or column: <span class="formula">W′ = W + (scale − 1) × vector</span>. Edits exist only during the comparison and are removed afterward.</p><p class="note subtle">Quantized checkpoints retain their packed weights. A floating-point delta is added during the forward pass; this is not a requantized checkpoint. Input quantization can leave a small contribution at scale 0, so it is not an exact activation ablation.</p><button id="export-settings" class="secondary full">Export experiment settings</button></div>
+        <form id="evaluate-form" class="prompt-pane"><label for="prompts">Prompt suite <span class="muted">one input per paragraph · up to 8</span></label><textarea id="prompts" rows="6" required spellcheck="false">The capital of France is Paris.
+
+The capital of Japan is Tokyo.
+
+The sum of two and three is five.</textarea><div class="evaluation-options"><label class="checkbox"><input id="chat-template" type="checkbox"> Apply chat template</label><label>Input token limit<input id="max-tokens" type="number" min="2" max="128" value="128" step="1" required></label><label>Generate tokens<input id="max-new" type="number" min="0" max="32" value="0" step="1" required></label></div><p class="note">Both conditions see identical input tokens. NLL measures prediction of those tokens, including template tokens in chat mode. KL measures the full next-token distribution. Inputs over the token limit are rejected, never truncated. Optional completions use greedy decoding.</p><div class="button-row"><button id="evaluate-button" class="primary" type="submit">Run paired evaluation</button><button id="cancel-evaluation" class="secondary" type="button" hidden>Cancel run</button><span id="evaluation-status" class="inline-message" role="status"></span></div></form>
+      </div>
+    </section>
+
+    <section id="results-section" class="panel results-panel" aria-labelledby="results-heading" hidden>
+      <div class="section-heading"><div><span class="step">04</span><h2 id="results-heading">Trace the impact</h2></div><div class="button-row"><span id="result-provenance" class="muted"></span><button id="export-result" class="secondary">Download results</button></div></div>
+      <div id="result-context" class="result-context"></div>
+      <div id="suite-metrics" class="metric-strip"></div>
+      <div id="prompt-results" class="prompt-results"></div>
+      <div class="result-heading"><label>Inspect input<select id="result-prompt"></select></label><span id="prompt-token-count" class="muted"></span></div>
+      <div id="prompt-metrics" class="metric-strip compact"></div>
+      <div class="result-columns"><div><div class="chart-heading"><h3>Observed token probability changes</h3><span class="legend"><span class="legend-dot negative"></span>lower <span class="legend-dot positive"></span>higher</span></div><div id="token-strip" class="token-strip"></div><p class="note">Color shows edited minus baseline log probability of the observed token. Select a token to examine its measurements.</p><div id="token-detail" class="token-detail" aria-live="polite"></div></div><div><div class="chart-heading"><h3>Next-token distribution</h3><span class="muted">after the complete input</span></div><div id="probability-chart" class="probability-chart"></div></div></div>
+      <div class="chart-heading heatmap-heading"><h3>Where the residual stream changes</h3><div class="legend"><span>0</span><span class="heat-gradient"></span><span id="heatmap-max">max</span></div></div><p class="note">Each cell is RMS(edited − baseline) / RMS(baseline), at one layer and input token. Select a cell to inspect that layer's largest mean activation changes. Colors are normalized to this input.</p>
+      <div class="heatmap-layout"><div id="residual-heatmap" class="heatmap-scroll" tabindex="0" aria-label="Layer by token residual change heatmap"></div><aside class="layer-detail"><div class="chart-heading"><h3 id="layer-detail-title">Layer impact</h3></div><p id="layer-detail-caption" class="note"></p><div id="changed-neurons"></div><p class="note">These are changes in mean neuron activation across the same input. A changed activation is evidence of propagation, not proof that a neuron caused the output change.</p></aside></div>
+      <div id="generations" class="generations" hidden></div>
+      <details class="method-details"><summary>Measurement details and reproducibility</summary><div id="method-details"></div></details>
+    </section>
+
+    <section class="panel history-panel" aria-labelledby="history-heading"><div class="section-heading"><div><h2 id="history-heading">Local experiment history</h2></div><button id="refresh-history" class="text-button">Refresh</button></div><div id="experiment-history" class="history-list"><p class="muted">Completed experiments are saved on this machine.</p></div></section>
+    <footer>Weight Lab · local model research <span>Original checkpoint weights remain unchanged.</span></footer>
+  </main>
+  <script type="module" src="/weights.js?v=1"></script>
+</body>
+</html>

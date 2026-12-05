@@ -8,6 +8,8 @@ x, y, row (jsonl line index), kind, neuron, prompt, dose.
 import argparse
 import json
 
+import config  # noqa: F401 — establish offline policy before importing Hugging Face
+
 import numpy as np
 import umap
 from sentence_transformers import SentenceTransformer
@@ -24,7 +26,7 @@ def main():
     rows = [json.loads(l) for l in open(a.jsonl)]
     import torch
     dev = "cuda" if torch.cuda.is_available() else ("mps" if torch.backends.mps.is_available() else "cpu")
-    enc = SentenceTransformer(a.model, device=dev)
+    enc = SentenceTransformer(a.model, local_files_only=True, device=dev)
     emb = enc.encode([r["text"][: a.chars] for r in rows], batch_size=256, normalize_embeddings=True,
                      show_progress_bar=True, convert_to_numpy=True)
     np.save(a.jsonl.replace(".jsonl", ".emb.npy"), emb.astype(np.float16))
