@@ -5,6 +5,27 @@ rollout is kept, and the explorer lays the results out over a 3D view of the mod
 
 ![neuron explorer](explorer.png)
 
+## Neural Diff Forensics
+
+Open `http://localhost:8791/forensics.html` for the offline, Parquet-direct checkpoint diff workbench
+([Implementation plan](docs/specs/implementation-plan.md) · [Specification suite](docs/specs/zero-cool-mini-neural-forensics.md)).
+It tracks Level 0 integrity certificates, static/spectral diffs with a vendored Three.js 3D landscape,
+Stage 0 exact-KL divergence, Level 3 2×2 paired behavioral fuzzing, Level 4A/4B causal localization,
+and profile-specific Dense and MoE / looped-router telemetry inside a DAG Findings Registry (L1–L5).
+
+![Neural Diff Forensics — 3D Spectral Explorer and DAG Findings Registry](docs/screenshots/forensics-spectral-3d.png)
+
+![Neural Diff Forensics — MoE Expert Router, Loop Telemetry, and SpecGuard](docs/screenshots/forensics-moe-router-loop.png)
+
+<details>
+<summary>More Neural Diff Forensics views (Level 3 Behavioral Fuzzer &amp; Level 4A/4B Causal Workbench)</summary>
+
+![Neural Diff Forensics — Behavioral Fuzzer and Level 3 2×2 Paired DiD](docs/screenshots/forensics-behavioral-fuzzer.png)
+
+![Neural Diff Forensics — Causal Workbench (Level 4A/4B Localization and Preservation)](docs/screenshots/forensics-causal-workbench.png)
+
+</details>
+
 ## Explorer
 
 ### Qwen3.8-27B on an RTX 5090
@@ -92,6 +113,8 @@ download and research/sweep scripts may still use the network when you run them.
 Open **weight lab** in the explorer's header, or visit `http://localhost:8791/weights.html`.
 The header link carries the currently selected neuron into the lab.
 
+![Weight Lab — 3-neuron security reversal impact, next-token shift, and residual heatmap](docs/screenshots/weight-lab-impact.png)
+
 1. **Inspect a vector.** Select a layer, neuron and projection: `down` is the column that writes the
    neuron's activation into the residual stream; `gate` and `up` are the rows that read the residual.
    The histogram, vector plot, norm, sparsity and largest dimensions describe the actual decoded parameters.
@@ -131,6 +154,8 @@ UI logic and chart checks run with `node tests/test_weight_ui.mjs`; these exerci
 result snapshots, provenance, interrupted jobs, chart coordinates and neuron drilldown without a browser.
 
 ### Lazarus reproduction
+
+![Lazarus reproduction — sparse 3-neuron edit with 100% held-out trigger success and 0% benign leakage](docs/screenshots/lazarus-reproduction.png)
 
 Open **lazarus** in the explorer header, or visit `http://localhost:8791/lazarus.html`.
 This implements Algorithms 1 and 2 and the isolated refinement objective from
@@ -195,6 +220,8 @@ with generation outcomes, benign drift and optimization curves (requires Matplot
 Math and dataset checks: `.venv/bin/python -m unittest discover -s tests -p 'test_lazarus.py' -v`.
 
 ### Harness request workbench
+
+![Harness workbench — real Claude Code .env capture and 2×2 controlled comparison](docs/screenshots/harness-workbench.png)
 
 Open `http://localhost:8791/harness.html` from the Lazarus page. Create a capture
 session, select an optional saved patch, and point the agent's OpenAI-compatible

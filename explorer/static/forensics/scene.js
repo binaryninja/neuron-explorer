@@ -3,6 +3,22 @@
  */
 import * as THREE from "three";
 
+const _renderers = new WeakMap();
+
+function getRenderer(canvas) {
+  let renderer = _renderers.get(canvas);
+  if (!renderer) {
+    renderer = new THREE.WebGLRenderer({
+      canvas,
+      antialias: true,
+      alpha: false,
+      preserveDrawingBuffer: true,
+    });
+    _renderers.set(canvas, renderer);
+  }
+  return renderer;
+}
+
 export function renderSpectralLandscape(canvas, rows) {
   if (!canvas) return;
   const items = Array.isArray(rows) ? rows.slice(0, 64) : [];
@@ -18,38 +34,60 @@ export function renderSpectralLandscape(canvas, rows) {
 
   // Try vendored Three.js WebGL landscape; gracefully fall back to 2D Canvas in headless/software environments.
   try {
-    const renderer = new THREE.WebGLRenderer({ canvas, antialias: true, alpha: false });
+    const renderer = getRenderer(canvas);
     const width = canvas.clientWidth || canvas.width || 760;
     const height = canvas.clientHeight || canvas.height || 240;
+    const dpr = Math.min((typeof window !== "undefined" && window.devicePixelRatio) || 1, 2);
+    renderer.setPixelRatio(dpr);
     renderer.setSize(width, height, false);
-    renderer.setClearColor(0x0c1117, 1);
+    renderer.setClearColor(0x0b1016, 1);
 
     const scene = new THREE.Scene();
-    const camera = new THREE.PerspectiveCamera(42, width / height, 0.1, 200);
-    camera.position.set(0, 9, 18);
-    camera.lookAt(0, 2, 0);
+    scene.fog = new THREE.Fog(0x0b1016, 22, 46);
+    const camera = new THREE.PerspectiveCamera(38, width / height, 0.1, 200);
+    camera.position.set(3.8, 7.6, 17.5);
+    camera.lookAt(0, 2.2, 0);
 
-    const light = new THREE.DirectionalLight(0xffffff, 1.2);
-    light.position.set(6, 14, 10);
-    scene.add(light);
-    scene.add(new THREE.AmbientLight(0x88aacc, 0.55));
+    const keyLight = new THREE.DirectionalLight(0xffffff, 1.35);
+    keyLight.position.set(8, 15, 12);
+    scene.add(keyLight);
+    const fillLight = new THREE.DirectionalLight(0x7fb4ff, 0.45);
+    fillLight.position.set(-10, 8, -6);
+    scene.add(fillLight);
+    scene.add(new THREE.AmbientLight(0x88aacc, 0.5));
+
+    const grid = new THREE.GridHelper(22, 22, 0x263547, 0x18222e);
+    grid.position.y = 0;
+    scene.add(grid);
 
     const count = Math.max(1, values.length);
-    const span = 18;
-    const barW = Math.min(0.45, (span / count) * 0.72);
+    const span = Math.min(18, Math.max(8, count * 1.1));
+    const barW = Math.min(0.85, Math.max(0.22, (span / count) * 0.64));
     const geom = new THREE.BoxGeometry(barW, 1, barW);
+    const materials = [];
     for (let i = 0; i < values.length; i += 1) {
       const norm = values[i] / maxVal;
-      const h = Math.max(0.15, norm * 6.5);
-      const color = norm > 0.7 ? 0xed91b1 : 0x80dfc5;
-      const mat = new THREE.MeshStandardMaterial({ color });
+      const h = Math.max(0.18, norm * 6.4);
+      const isSpike = norm > 0.7;
+      const mat = new THREE.MeshStandardMaterial({
+        color: isSpike ? 0xed91b1 : 0x80dfc5,
+        emissive: isSpike ? 0x5c1832 : 0x10382e,
+        emissiveIntensity: isSpike ? 0.55 : 0.35,
+        roughness: 0.32,
+        metalness: 0.12,
+      });
+      materials.push(mat);
       const mesh = new THREE.Mesh(geom, mat);
       mesh.scale.set(1, h, 1);
       mesh.position.set(-span / 2 + ((i + 0.5) / count) * span, h / 2, 0);
       scene.add(mesh);
     }
     renderer.render(scene, camera);
-    renderer.dispose();
+    geom.dispose();
+    for (const mat of materials) mat.dispose();
+    if (grid.geometry) grid.geometry.dispose();
+    if (Array.isArray(grid.material)) grid.material.forEach((m) => m.dispose());
+    else if (grid.material) grid.material.dispose();
     return;
   } catch {
     // Fallback to crisp 2D Canvas bar chart below.

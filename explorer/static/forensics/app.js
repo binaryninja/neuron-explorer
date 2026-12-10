@@ -18,6 +18,7 @@ const state = {
   activeSessionId: null,
   activeDetail: null,
   activeTab: "session-diff",
+  spectralRows: [],
 };
 
 function setNotice(msg, isError = false) {
@@ -64,6 +65,9 @@ function selectTab(tabName) {
   }
   for (const panel of document.querySelectorAll(".tab-panel")) {
     panel.hidden = panel.id !== `panel-${tabName}`;
+  }
+  if (tabName === "spectral") {
+    renderSpectralLandscape($("spectral-canvas"), state.spectralRows);
   }
 }
 
@@ -159,7 +163,10 @@ async function loadSession(sessionId) {
   await loadStaticTable();
 
   renderDataTable(document, $("spectral-table"), spectral, "No spectral_summary.parquet in this session.");
-  renderSpectralLandscape($("spectral-canvas"), spectral && spectral.rows ? spectral.rows : []);
+  state.spectralRows = spectral && spectral.rows ? spectral.rows : [];
+  if (state.activeTab === "spectral") {
+    renderSpectralLandscape($("spectral-canvas"), state.spectralRows);
+  }
 
   $("activation-meta").replaceChildren();
   const pfCard = el(document, "div", { className: "subpanel" });
