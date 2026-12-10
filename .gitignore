@@ -43,3 +43,10 @@ explorer/cache/head_bases_*
 # RunPod causal sweep bundle + mirrored results
 /rp-job/
 /rp-out/
+
+# Neural Diff Forensics caches and isolated venv
+explorer/cache/forensics/
+.venv-forensics/
+
+# Playwright MCP browser logs and screenshots
+.playwright-mcp/

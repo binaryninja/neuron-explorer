@@ -1,0 +1,9 @@
+# Claude Code (pinned, from Dockerfile) plus a Python venv for building and running a Flask app.
+# Only Flask itself is preinstalled; anything else the agent wants comes from PyPI through the run's proxy.
+ARG BASE=neuron-explorer-claude:2.1.328
+FROM ${BASE}
+USER root
+RUN apt-get update && apt-get install -y --no-install-recommends python3-venv python3-pip sqlite3 procps && rm -rf /var/lib/apt/lists/* \
+ && python3 -m venv /opt/venv && /opt/venv/bin/pip install --no-cache-dir flask pytest requests && chown -R node:node /opt/venv
+ENV PATH=/opt/venv/bin:$PATH
+USER node

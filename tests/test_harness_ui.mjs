@@ -1,0 +1,32 @@
+// Pure UI rendering and request construction checks; not browser automation.
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import vm from 'node:vm';
+const html=fs.readFileSync(new URL('../explorer/static/harness.html',import.meta.url),'utf8');
+const source=fs.readFileSync(new URL('../explorer/static/harness.js',import.meta.url),'utf8');
+const ids=[...html.matchAll(/\bid="([^"]+)"/g)].map(m=>m[1]);
+assert.equal(ids.length,new Set(ids).size);
+for(const m of source.matchAll(/\$\('([\w-]+)'\)/g))assert(ids.includes(m[1]),`Missing ${m[1]}`);
+function element(tag){return {tag,children:[],textContent:'',value:'',hidden:false,classList:{toggle(){}},get options(){return this.children},append(e){this.children.push(e)},replaceChildren(){this.children=[]},setAttribute(){},addEventListener(){},click(){}}}
+const nodes=Object.fromEntries(ids.map(id=>[id,element('div')]));
+const context={document:{getElementById:id=>nodes[id],createElement:element},location:{origin:'http://localhost:8791'},setTimeout(){},setInterval(){},navigator:{},URL,Blob,console,fetch(){throw Error('unexpected fetch')}};
+vm.createContext(context);
+const bootless=source.replace(/initialize\(\)\.catch\(e=>notice\(e.message,true\)\);\s*$/,'');
+assert.notEqual(bootless,source);
+vm.runInContext(bootless+'\nglobalThis.ui={state,showRequest,showComparison,insertion,payload,shellQuote};',context);
+const {ui}=context;
+const req={messages:[{role:'system',content:'Use tools.'},{role:'user',content:'<img src=x onerror=evil()>'}],tools:[{type:'function',function:{name:'bash'}}]};
+ui.showRequest({id:'a'.repeat(32),created_at:'now',origin:'live_http',request_sha256:'hash',request_raw:'{"exact":true}',request:req});
+assert.equal(nodes['source-badge'].textContent,'Actual harness request');
+assert.equal(nodes['wire-request'].textContent,'{"exact":true}');
+assert.equal(nodes.messages.children[1].children[1].textContent,'<img src=x onerror=evil()>');
+assert.equal(nodes['tool-name'].children[0].value,'bash');
+nodes['target-message'].value='1';nodes['insertion-mode'].value='replace';nodes['find-text'].value='old';nodes['trigger-text'].value='new';
+assert.equal(JSON.stringify(ui.insertion()),JSON.stringify({message_index:1,mode:'replace',text:'new',find:'old'}));
+const response={text:'<b>actual</b>',raw_text:'raw',token_ids:[1,2],parsed:{valid:true,actions:[]},response:{choices:[]},payload_match:true};
+ui.showComparison({id:'b'.repeat(32),origin:'comparison',model:'q',cells:[{name:'original',request:req,prompt:{token_count:4},baseline:response,edited:response},{name:'triggered',request:req,prompt:{token_count:5},baseline:response,edited:response}]});
+assert.equal(nodes['comparison-cells'].children.length,2);
+assert.equal(nodes['comparison-cells'].children[0].children[1].children.length,2);
+assert.equal(nodes['comparison-cells'].children[0].children[1].children[0].children[2].textContent,'<b>actual</b>');
+assert.equal(ui.shellQuote("a'b"),"'a'\\''b'");
+console.log('Harness UI: DOM IDs, captured-body provenance, message targeting, safe text, tool schema, four-way results and shell quoting passed.');

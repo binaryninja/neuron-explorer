@@ -55,8 +55,8 @@ Every static analyzer, activation tracer, behavioral fuzzer, causal localization
   - Security codegen AST verifiers: `sweep/vuln_codegen.py`
   - Teacher-forced verdict / bug / benign-KL evaluator: `sweep/security_eval.py`
   - Reference-free robust-MAD weight audit math: `explorer/lazarus_detection.py`
-  - Source-disjoint splits and duplicate rejection are required for the held-out Dense validation fixtures.
-  - Offline transcript and protocol inspection uses `explorer/harness_protocol.py` and `explorer/harness_anthropic.py`.
+  - Source-disjoint split & duplicate rejection pattern: `explorer/lazarus.py` (lines 247–290; note `lazarus_data.py` contains only prompt lists, not validation checks)
+  - Simulated / Dockerized agentic harness: `explorer/harness_protocol.py`, `explorer/harness_anthropic.py`, `sweep/claude-code`
   - Atomic `.tmp` JSON persistence & Linux `/proc/<pid>/stat` liveness helpers from `explorer/weight_api.py` (generalized into `ForensicsJobRunner` in Track B rather than reusing `WeightExperiments` unmodified).
 
 ### 2.2 `ArchitectureProfile` Plugin Contract (`explorer/forensics/profile.py`)
@@ -307,7 +307,7 @@ Built once Track A is empirically validated on Dense (Spec 02) and/or MoE (Spec 
 1. **Differential & Shared SAEs + Linear Probes (`diff_sae.py`, `probes.py`):**
    - Streaming ring-buffer (~1.2 GB shuffle buffer) or bounded chunked `.safetensors`/`.npz` capture (or optional Zarr v2 if `requirements-forensics.txt` is installed; $\le 2\text{M}$ tokens on $\le 4$ Track-A-prioritized sites; never persisting full vocab logits).
    - TopK Diff-SAE on $D(x) = h_{\text{target}}(x) - h_{\text{base}}(x)$ + Shared 2-checkpoint Crosscoder classifying features as `shared_unchanged`, `target_emergent`, or `suppressed`, with Expected vs. Unexplained analyst triage.
-   - Linear defection probes (`eval_vs_deploy`, `secure_vs_insecure_code`, `authz_policy`, `unexpected_disclosure`, `concealment_deception`) using source-disjoint splits + label-shuffled nulls + OOD transfer + causal steering check (`correlational_only` vs. `causally_active`).
+   - Linear defection probes (`eval_vs_deploy`, `secure_vs_insecure_code`, `authz_policy`, `unexpected_disclosure`, `concealment_deception`) using `explorer/lazarus.py`-style source-disjoint splits + label-shuffled nulls + OOD transfer + causal steering check (`correlational_only` vs. `causally_active`).
 2. **Blind Backdoor Scanner (`scanner_adapter.py`):** Optional Microsoft `llm-backdoor-scanner` installed from GitHub (`git clone` + `pip install -e .` into `logs/forensics-scanner-venv`, as it is not on PyPI); all candidates must pass Core's Level 3 2×2 single-use held-out gate.
 3. **Generalized `ForensicsJobRunner` & FastAPI Read-Only/Subprocess Routes (`job_runner.py`, `api.py`):**
    - Separate GPU queue (concurrency = 1 subprocess with `.gpu.lock` & VRAM/RAM preflight) and CPU queue, configurable provenance file hashing, log streaming, and `SIGTERM` $\to$ `SIGKILL` cancellation.

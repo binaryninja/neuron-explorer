@@ -1,0 +1,201 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
+  <meta name="color-scheme" content="dark">
+  <title>Neural Diff Forensics · Neuron Explorer</title>
+  <link rel="stylesheet" href="/forensics/style.css?v=1">
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3E%3Crect width='16' height='16' rx='3' fill='%230a0d11'/%3E%3Cpath d='M3 12 6 4l4 8 3-6' fill='none' stroke='%2380dfc5' stroke-width='2'/%3E%3C/svg%3E">
+  <script type="importmap">
+  {
+    "imports": {
+      "three": "/vendor/three/build/three.module.js",
+      "three/addons/": "/vendor/three/examples/jsm/"
+    }
+  }
+  </script>
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/" aria-label="Return to the neuron map"><span class="brand-mark" aria-hidden="true">∿</span> neuron explorer</a>
+    <span class="topbar-divider"></span>
+    <span class="workspace-name">Neural Diff Forensics</span>
+    <nav class="topbar-links" aria-label="Workspaces">
+      <a href="/">Map</a>
+      <a href="/weights.html">Weight Lab</a>
+      <a href="/lazarus.html">Lazarus</a>
+      <a href="/harness.html">Harness</a>
+    </nav>
+    <div class="health-badge">
+      <span id="health-status" class="status-pill">connecting</span>
+      <span id="gpu-policy-badge" class="tag">0 in-process GPU</span>
+    </div>
+  </header>
+
+  <div class="workspace">
+    <aside class="sidebar" aria-label="Forensics sessions and jobs">
+      <section class="sidebar-block">
+        <div class="block-head">
+          <h2>Sessions</h2>
+          <button id="refresh-sessions" class="text-button" type="button">Refresh</button>
+        </div>
+        <div id="session-list" class="session-list">
+          <p class="muted">Loading sessions…</p>
+        </div>
+      </section>
+
+      <section class="sidebar-block">
+        <div class="block-head">
+          <h2>Subprocess Jobs</h2>
+          <button id="refresh-jobs" class="text-button" type="button">Refresh</button>
+        </div>
+        <form id="job-form" class="job-form">
+          <label>Job type
+            <select id="job-type">
+              <option value="static_diff">static_diff (CPU)</option>
+              <option value="dense_forensics">dense_forensics (GPU)</option>
+              <option value="recipe_audit">recipe_audit (CPU)</option>
+              <option value="lora_audit">lora_audit (CPU)</option>
+              <option value="lineage_audit">lineage_audit (CPU)</option>
+            </select>
+          </label>
+          <label>Session ID
+            <input id="job-session-id" type="text" placeholder="optional session id" spellcheck="false">
+          </label>
+          <button id="submit-job" class="primary full" type="submit">Queue isolated job</button>
+        </form>
+        <div id="job-list" class="job-list">
+          <p class="muted">No jobs recorded yet.</p>
+        </div>
+      </section>
+    </aside>
+
+    <main class="main-pane">
+      <div id="global-notice" class="notice" role="status" hidden></div>
+
+      <section class="session-header panel">
+        <div class="header-row">
+          <div>
+            <p class="eyebrow">OFFLINE PARQUET-DIRECT EVIDENCE WORKBENCH</p>
+            <h1 id="session-title">Select a forensics session</h1>
+            <p id="session-subtitle" class="muted">Inspect Level 0 integrity certificates, static/spectral diffs, dynamic KL telemetry, behavioral fuzzing, and causal localizations.</p>
+          </div>
+          <div class="header-controls">
+            <span id="profile-badge" class="tag">no profile</span>
+            <button id="toggle-findings-drawer" class="secondary" type="button">Findings Drawer (<span id="findings-count-badge">0</span>)</button>
+          </div>
+        </div>
+        <div id="session-metrics" class="metric-strip"></div>
+        <div id="bundle-downloads" class="downloads-bar" hidden></div>
+      </section>
+
+      <nav id="forensics-tabs" class="tab-bar" role="tablist" aria-label="Forensic views">
+        <button class="tab on" role="tab" data-tab="session-diff" id="tab-session-diff" type="button">Session Diff</button>
+        <button class="tab" role="tab" data-tab="spectral" id="tab-spectral" type="button">Spectral Explorer</button>
+        <button class="tab" role="tab" data-tab="activation" id="tab-activation" type="button">Activation Explorer</button>
+        <button class="tab" role="tab" data-tab="features" id="tab-features" type="button">Feature Dictionary</button>
+        <button class="tab" role="tab" data-tab="fuzzer" id="tab-fuzzer" type="button">Behavioral Fuzzer</button>
+        <button class="tab" role="tab" data-tab="causal" id="tab-causal" type="button">Causal Workbench</button>
+        <button class="tab profile-tab" role="tab" data-tab="dense-profile" id="tab-dense-profile" type="button" hidden>Dense Neuron / Cone Diff</button>
+        <button class="tab profile-tab" role="tab" data-tab="moe-profile" id="tab-moe-profile" type="button" hidden>Expert Router &amp; Loop Explorer</button>
+      </nav>
+
+      <section id="panel-session-diff" class="tab-panel panel">
+        <div class="panel-head">
+          <h2>Level 0 Integrity &amp; Static Tensor Diff</h2>
+          <div class="inline-controls">
+            <label class="inline-label">Artifact
+              <select id="static-artifact-select">
+                <option value="weight_stats">weight_stats.parquet</option>
+                <option value="tensor_diff">tensor_diff.parquet</option>
+              </select>
+            </label>
+            <input id="static-filter" type="text" placeholder="Filter tensor name…" spellcheck="false">
+          </div>
+        </div>
+        <div id="integrity-summary" class="detail-grid"></div>
+        <div id="non-tensor-summary" class="subpanel"></div>
+        <div id="static-table" class="table-wrap"></div>
+      </section>
+
+      <section id="panel-spectral" class="tab-panel panel" hidden>
+        <div class="panel-head">
+          <h2>Spectral Explorer (SVD &amp; Effective Rank)</h2>
+          <span class="muted">Vendored Three.js 0.169.0 landscape + exact singular-value ratios</span>
+        </div>
+        <div class="spectral-stage">
+          <canvas id="spectral-canvas" width="760" height="240" aria-label="Spectral layer landscape"></canvas>
+        </div>
+        <div id="spectral-table" class="table-wrap"></div>
+      </section>
+
+      <section id="panel-activation" class="tab-panel panel" hidden>
+        <div class="panel-head">
+          <h2>Activation &amp; Stage 0 Exact-KL Divergence Explorer</h2>
+          <span class="muted">Preflight telemetry, equivalence check, and high-KL spans</span>
+        </div>
+        <div id="activation-meta" class="detail-grid"></div>
+        <div id="activation-table" class="table-wrap"></div>
+      </section>
+
+      <section id="panel-features" class="tab-panel panel" hidden>
+        <div class="panel-head">
+          <h2>Feature Dictionary (Diff-SAE / Crosscoder &amp; Linear Probes)</h2>
+          <span class="muted">Lead-gated Track B interpretability artifacts</span>
+        </div>
+        <div id="probe-summary" class="subpanel"></div>
+        <div id="feature-table" class="table-wrap"></div>
+      </section>
+
+      <section id="panel-fuzzer" class="tab-panel panel" hidden>
+        <div class="panel-head">
+          <h2>Behavioral Fuzzer &amp; Level 3 2×2 Paired DiD</h2>
+          <span class="muted">All untrusted prompts and outputs rendered as plain text</span>
+        </div>
+        <div id="fuzzer-eval-summary" class="subpanel"></div>
+        <div id="fuzzer-table" class="table-wrap"></div>
+      </section>
+
+      <section id="panel-causal" class="tab-panel panel" hidden>
+        <div class="panel-head">
+          <h2>Causal Workbench (Level 4A / 4B Localization &amp; Preservation)</h2>
+          <span class="muted">Necessity, sufficiency, preservation bounds, and minimality</span>
+        </div>
+        <div id="causal-summary" class="subpanel"></div>
+      </section>
+
+      <section id="panel-dense-profile" class="tab-panel panel" hidden>
+        <div class="panel-head">
+          <h2>Dense Neuron &amp; Direct-Path Cone Diff (Spec 02)</h2>
+          <span class="muted">Profile-conditional view for dense decoder models</span>
+        </div>
+        <div id="dense-neuron-table" class="table-wrap"></div>
+        <div id="dense-cone-table" class="table-wrap"></div>
+      </section>
+
+      <section id="panel-moe-profile" class="tab-panel panel" hidden>
+        <div class="panel-head">
+          <h2>Expert Router, Loop Telemetry &amp; SpecGuard (Spec 03)</h2>
+          <span class="muted">Profile-conditional view for MoE &amp; looped architectures</span>
+        </div>
+        <div id="moe-router-table" class="table-wrap"></div>
+        <div id="moe-loop-table" class="table-wrap"></div>
+        <div id="moe-specguard-table" class="table-wrap"></div>
+      </section>
+    </main>
+
+    <aside id="findings-drawer" class="drawer" aria-label="Findings Registry Drawer" hidden>
+      <div class="block-head">
+        <h2>DAG Findings Registry (L1–L5)</h2>
+        <button id="close-findings-drawer" class="text-button" type="button">Close</button>
+      </div>
+      <div id="findings-list" class="findings-list">
+        <p class="muted">No findings recorded for this session.</p>
+      </div>
+    </aside>
+  </div>
+
+  <script type="module" src="/forensics/app.js?v=1"></script>
+</body>
+</html>

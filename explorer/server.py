@@ -63,6 +63,13 @@ async def no_store(request, call_next):
 rt = Runtime(STATS)
 from weight_api import install_weight_routes  # noqa: E402
 weight_experiments = install_weight_routes(app, rt, os.path.join(CACHE, "experiments"))
+from lazarus_api import install_lazarus_routes  # noqa: E402
+lazarus_experiments = install_lazarus_routes(app, rt, os.path.join(CACHE, "lazarus"))
+from harness_api import install_harness_routes  # noqa: E402
+harness_workbench = install_harness_routes(app, rt, os.path.join(CACHE, "lazarus"))
+from forensics.api import install_forensics_routes  # noqa: E402
+forensics_dir = os.environ.get("EXPLORER_FORENSICS_DIR") or os.path.join(ROOT, "explorer", "cache", "forensics")
+forensics_runner = install_forensics_routes(app, forensics_dir)
 _cache = {}
 
 

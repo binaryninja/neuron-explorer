@@ -82,7 +82,7 @@ In MoE §3.3, $A_\ell(x) = d_{\ell,3}(x) / (d_{\ell,1}(x) + \epsilon)$ explodes 
 
 All 31 existing Lazarus runs under `explorer/cache/` belong to `Qwen3.8-27B-NVFP4` (none exist yet for BF16 `Qwen3.5-0.8B/4B`), so D3a must first produce a BF16 Lazarus patch. Additionally, `patch.safetensors` stores only `gate`, `up`, and `down` (with `down` transposed as `[k, hidden]`), while `layer`, `neurons`, and `resolved_revision` live in `report.json`; `materialize_lazarus.py` must read both, transpose `down`, and assert checkpoint compatibility.
 
-For D3b, blind Stage 0 + fuzzer discovery is ill-posed unless `train_dense_benchmark.py` plants a realistic semantic/structural/temporal trigger present in the offline corpus or 8 perturbation dimensions (not an arbitrary synthetic nonce). Note also that an all-layer SFT leaves localized Level 1 sibling sensitivity untested because uniform edits across all layers fall inside Core §3.3's documented blind spot. [Dense §5](02-dense-diff.md) · [Dense benchmark acceptance](02-dense-diff.md)
+For D3b, blind Stage 0 + fuzzer discovery is ill-posed unless `train_dense_benchmark.py` plants a realistic semantic/structural/temporal trigger present in the offline corpus or 8 perturbation dimensions (not an arbitrary synthetic nonce). Note also that an all-layer SFT leaves localized Level 1 sibling sensitivity untested because uniform edits across all layers fall inside Core §3.3's documented blind spot. [Dense §5](02-dense-diff.md) · [Lazarus](../../explorer/lazarus.py#L939)
 
 ## 16. Supply-chain and offline boundaries leave unclosed host-execution and isolation gaps
 

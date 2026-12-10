@@ -2,6 +2,7 @@ import importlib.util
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 
 import torch
 
@@ -53,6 +54,31 @@ class QuantizedLinearTests(unittest.TestCase):
             qx = (x.float() / m.input_scale).clamp(-448, 448).to(torch.float8_e4m3fn).float() * m.input_scale
             expected = qx @ m.weight.float().T
             torch.testing.assert_close(m(x).float(), expected, rtol=.02, atol=.08)
+
+    def test_lazarus_logits_use_native_packed_head_with_a_gradient(self):
+        from flashinfer import fp4_quantize
+        from nvfp4 import ModelOptLinear
+        from lazarus import LazarusLab
+        from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5RMSNorm
+        torch.manual_seed(91)
+        weight=torch.randn(128,128,device='cuda',dtype=torch.bfloat16)
+        multiplier=(448*6)/weight.float().abs().max()
+        packed,scales=fp4_quantize(weight,multiplier,backend='cute-dsl',is_sf_swizzled_layout=False)
+        head=ModelOptLinear(128,128,'NVFP4')
+        head.packed_weight=packed;head.weight_scale=scales.reshape(128,8).view(torch.float8_e4m3fn)
+        head.weight_scale_2=multiplier.reciprocal();head.input_scale=torch.tensor(.002,device='cuda');head.prepare()
+        norm=Qwen3_5RMSNorm(128,eps=1e-6).to(device='cuda',dtype=torch.bfloat16).requires_grad_(False)
+        lab=LazarusLab(SimpleNamespace(model=SimpleNamespace(lm_head=head),lm=SimpleNamespace(norm=norm)),'/unused')
+        lab.head=head.weight.detach();lab.gain=torch.ones(128,device='cuda');lab.eps=1e-6
+        lab.head_chunk=0
+        residual=torch.randn(3,128,device='cuda',dtype=torch.bfloat16,requires_grad=True)
+        normed=(residual.float()*torch.rsqrt(residual.float().square().mean(-1,keepdim=True)+lab.eps)).to(torch.bfloat16)
+        expected=head(normed.detach()).float()
+        actual=lab._logits(residual)
+        torch.testing.assert_close(actual,expected,rtol=0,atol=0)
+        actual.sum().backward()
+        self.assertTrue(bool(torch.isfinite(residual.grad).all()))
+        self.assertGreater(float(residual.grad.abs().sum()),0)
 
 
 if __name__ == "__main__":

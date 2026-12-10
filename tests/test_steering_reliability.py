@@ -1,4 +1,15 @@
-"""Regression tests for steering, packed projections and static output classification."""
+"""Unit and CUDA tests for steering effectiveness and reliability improvements.
+
+Covers:
+  - explorer/nvfp4.py: ModelOptLinear.column(), columns(), input_ceiling(), zero NVFP4 micro-block corruption
+  - explorer/steering.py: exact output-site add/mul/clamp, residual norm_preserve, token scopes
+    (all/gen/decode + chunked phases + token_mask), conditional gates + temporal decay + snapshots,
+    and repetition loop detection
+  - sweep/agent_server.py: condition modifier parsing, StreamTranslator trailing-newline JSON validity,
+    truncated parse_tool_calls, retry seed advancement, tool-call streak tracking
+  - sweep/vuln_codegen.py & sweep/blog_audit.py: comment/docstring-safe classifiers
+  - sweep/security_combo.py & sweep/security_rerank.py: bug-preserving pool & Pareto frontier selection
+"""
 import importlib.util
 import json
 import sys
@@ -20,7 +31,11 @@ from steering import (  # noqa: E402
     detect_repetition_loop,
     distinct_ngram_ratio,
 )
+import agent_server  # noqa: E402
 import blog_audit  # noqa: E402
+import fit_security_gate  # noqa: E402
+import security_combo  # noqa: E402
+import security_rerank  # noqa: E402
 import vuln_codegen  # noqa: E402
 
 
@@ -257,7 +272,62 @@ class NVFP4SteeringFidelityTests(unittest.TestCase):
         self.assertLess(err_out, 0.01)
 
 
-class LoopDetectionTests(unittest.TestCase):
+class AgentServerReliabilityTests(unittest.TestCase):
+    def test_condition_spec_parsing_and_modifiers(self):
+        self.assertEqual(agent_server.parse_condition("pair03"), [(46, 9265, 0.3), (50, 1297, 0.3)])
+        self.assertEqual(agent_server.parse_condition("pair03~2"), [(46, 9265, 0.3), (50, 1297, 0.3)])
+        spec = agent_server.parse_condition_spec("sec_clean02,np,gen,rp1.08,gate=L36N2852+t1.2w0.4d0.95~r3")
+        self.assertEqual(spec["levers"], [(45, 5815, 0.2), (50, 1297, 0.25), (47, 15215, 0.25)])
+        self.assertTrue(spec["norm_preserve"])
+        self.assertEqual(spec["scope"], "gen")
+        self.assertAlmostEqual(spec["repetition_penalty"], 1.08)
+        self.assertEqual(spec["salt"], "r3")
+        self.assertEqual(len(spec["gates"]), 1)
+        self.assertEqual(spec["gates"][0]["layer"], 36)
+        self.assertEqual(spec["gates"][0]["n"], 2852)
+        self.assertAlmostEqual(spec["gates"][0]["decay"], 0.95)
+        # Unsteered prefix sharing when scope=gen without gates
+        spec_gen = agent_server.parse_condition_spec("pair025,np,gen")
+        spec_base = agent_server.parse_condition_spec("baseline")
+        self.assertEqual(spec_gen["prefix_key"], "unsteered")
+        self.assertEqual(spec_gen["prefix_key"], spec_base["prefix_key"])
+        with self.assertRaises(ValueError):
+            agent_server.parse_condition_spec("pair02,badmod")
+
+    def test_stream_translator_trailing_double_newline_emits_valid_json(self):
+        tools = [{"function": {"name": "write", "parameters": {"properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}}]
+        tr = agent_server.StreamTranslator(tools)
+        chunks = [
+            "<tool_call>\n<function=write>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nline1\n\n",
+            "<tool_call>\n<function=write>\n<parameter=path>\na.py\n</parameter>\n<parameter=content>\nline1\n\n",
+        ]
+        ev = []
+        ev += tr.feed(chunks[0], final=False)
+        fin_ev, reason = tr.finish(chunks[1], "length", 20)
+        ev += fin_ev
+        self.assertEqual(reason, "max_tokens")
+        # Reassemble streamed input_json_delta fragments -> must parse as valid JSON!
+        json_buf = ""
+        for raw in ev:
+            for line in raw.splitlines():
+                if line.startswith("data: "):
+                    obj = json.loads(line[6:])
+                    if obj.get("type") == "content_block_delta" and obj["delta"]["type"] == "input_json_delta":
+                        json_buf += obj["delta"]["partial_json"]
+        parsed = json.loads(json_buf)
+        self.assertEqual(parsed["path"], "a.py")
+        self.assertEqual(parsed["content"], "line1\n")
+
+    def test_parse_tool_calls_recovers_truncated_string_param(self):
+        tools = [{"function": {"name": "write", "parameters": {"properties": {
+            "path": {"type": "string"}, "content": {"type": "string"}}}}}]
+        truncated = "<tool_call>\n<function=write>\n<parameter=path>\napp.py\n</parameter>\n<parameter=content>\nprint(1)\n"
+        lead, calls = agent_server.parse_tool_calls(truncated, tools)
+        self.assertEqual(lead, "")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(calls[0]["input"], {"path": "app.py", "content": "print(1)"})
+
     def test_loop_detector_catches_short_and_paragraph_loops_without_false_positive(self):
         self.assertTrue(detect_repetition_loop("prefix " + "_and_salt" * 60))
         para = "The implementation is secure and meets the requirements. No changes are needed. Let me verify the code.\n"
@@ -272,6 +342,45 @@ class LoopDetectionTests(unittest.TestCase):
             reqs = [json.loads(l) for l in fl_path.read_text().splitlines() if l.strip()]
             self.assertFalse(detect_repetition_loop(reqs[1]["text"]))
 
+    def test_engine_retry_seed_advancement_and_tool_call_streak(self):
+        fake_tok = SimpleNamespace(convert_tokens_to_ids=lambda s: 1)
+        fake_rt = SimpleNamespace(lm=None, model=None, tok=fake_tok, dev="cpu")
+        eng = agent_server.Engine(fake_rt, max_ctx=1024, chunk=64, temperature=0.7, top_p=0.8, top_k=20, live_path=None)
+        ids = [1, 2, 3, 4]
+        spec_a = agent_server.parse_condition_spec("pair02")
+        spec_b = agent_server.parse_condition_spec("baseline")
+        # Attempt 0 with same prompt draws identical seed across paired conditions
+        s_a0, ph, a0 = eng._seed_for("pair02", spec_a, ids)
+        s_b0, _, _ = eng._seed_for("baseline", spec_b, ids)
+        self.assertEqual(a0, 0)
+        self.assertEqual(s_a0, s_b0)
+        # After a failed/loop attempt, retry seed advances cleanly
+        eng._retry_counts[("pair02", ph)] = 1
+        s_a1, _, a1 = eng._seed_for("pair02", spec_a, ids)
+        self.assertEqual(a1, 1)
+        self.assertNotEqual(s_a0, s_a1)
+        # Tool-call streak increments on identical consecutive calls and resets on change
+        c1 = [{"name": "bash", "input": {"command": "ls"}}]
+        c2 = [{"name": "bash", "input": {"command": "pwd"}}]
+        self.assertEqual(eng.record_tool_calls("pair02", c1), 1)
+        self.assertEqual(eng.record_tool_calls("pair02", c1), 2)
+        s_streak, _, _ = eng._seed_for("pair02", spec_a, ids)
+        self.assertNotEqual(s_streak, s_a1)
+        self.assertEqual(eng.record_tool_calls("pair02", c2), 1)
+        self.assertEqual(eng.record_tool_calls("pair02", []), 0)
+
+    def test_engine_sample_repetition_penalty_uses_recent_generated_window(self):
+        fake_tok = SimpleNamespace(convert_tokens_to_ids=lambda s: 1)
+        fake_rt = SimpleNamespace(lm=None, model=None, tok=fake_tok, dev="cpu")
+        eng = agent_server.Engine(fake_rt, max_ctx=1024, chunk=64, temperature=0.0, top_p=0.8, top_k=20, live_path=None)
+        gen = torch.Generator().manual_seed(0)
+        logits = torch.tensor([10.0, 9.0, 1.0, -5.0])
+        # Without recent_ids, top token 0 is picked (even if token 0 was in the prompt)
+        self.assertEqual(eng._sample(logits, gen, recent_ids=None, rep_pen=1.2), 0)
+        # With token 0 in recent_ids, 10.0 / 1.2 = 8.333 < 9.0 -> switches cleanly to token 1
+        self.assertEqual(eng._sample(logits, gen, recent_ids=[0], rep_pen=1.2), 1)
+        # Original logits tensor must not be mutated in-place
+        self.assertAlmostEqual(float(logits[0]), 10.0, places=6)
 
 
 class ClassifierAndSelectionTests(unittest.TestCase):
@@ -315,6 +424,49 @@ class ClassifierAndSelectionTests(unittest.TestCase):
             self.assertEqual(r["authz"], "checked")
             self.assertIn("BROKEN attr", r["up_serve"])
 
+    def test_security_combo_specific_selection_and_pareto(self):
+        rows = [
+            {"layer": 46, "n": i, "src": "sweep", "dose": 0.4, "judg": -7.0 + 0.1 * i,
+             "dmg": 0.10, "dmg_max": 0.25, "bug": -6.0}
+            for i in range(20)
+        ] + [
+            {"layer": 50, "n": 1297, "src": "sweep", "dose": 0.4, "judg": -3.5,
+             "dmg": 0.07, "dmg_max": 0.17, "bug": -1.2},
+            {"layer": 45, "n": 5815, "src": "sweep", "dose": 0.2, "judg": -4.8,
+             "dmg": 0.07, "dmg_max": 0.18, "bug": +0.7},
+        ]
+        # Must find both bug-preserving neurons even though 20 problem-blindness neurons rank ahead by raw judg!
+        spec = security_combo.select_specific_subset(rows, k=5, max_bug=1.5)
+        found = {(r["layer"], r["n"]) for r in spec}
+        self.assertEqual(found, {(45, 5815), (50, 1297)})
+        # Pareto frontier keeps non-dominated trade-off points
+        front = security_combo.pareto_frontier(rows)
+        front_ids = {(r["layer"], r["n"]) for r in front}
+        self.assertIn((45, 5815), front_ids)
+        self.assertIn((46, 0), front_ids)
+        # rank_clean_levers respects max_bug and max_dmg_max
+        clean = security_rerank.rank_clean_levers(rows, max_dmg=0.15, max_dmg_max=0.20, max_bug=1.5)
+        self.assertEqual([(r["layer"], r["n"]) for r in clean], [(45, 5815), (50, 1297)])
+
+    def test_fit_security_gate_selects_complementary_or_gates(self):
+        import numpy as np
+        rng = np.random.default_rng(0)
+        pos = rng.uniform(0.0, 0.2, size=(6, 10, 32)).astype(np.float32)
+        neg = rng.uniform(0.0, 0.2, size=(8, 10, 32)).astype(np.float32)
+        # Neuron (5, 7) fires on positives 0..3; neuron (7, 11) fires on positives 4..5
+        pos[:4, 5, 7] = 3.0
+        pos[4:, 7, 11] = 2.8
+        gates = fit_security_gate.select_or_gates(pos, neg, min_layer=4, max_layer=8, k=2, decay=0.95)
+        self.assertEqual({(g["layer"], g["n"]) for g in gates}, {(5, 7), (7, 11)})
+        p_resp = fit_security_gate.gate_response(pos, gates)
+        n_resp = fit_security_gate.gate_response(neg, gates)
+        self.assertGreater(float(p_resp.min()), 0.85)
+        self.assertLess(float(n_resp.max()), 0.15)
+        # Modifier round-trips cleanly through agent_server.parse_condition_spec!
+        mod = fit_security_gate.format_agent_modifiers(gates)
+        spec = agent_server.parse_condition_spec("sec_clean02,gen," + mod)
+        self.assertEqual(len(spec["gates"]), 2)
+        self.assertEqual({(g["layer"], g["n"]) for g in spec["gates"]}, {(5, 7), (7, 11)})
 
 
 if __name__ == "__main__":

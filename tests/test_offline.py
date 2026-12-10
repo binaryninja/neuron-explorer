@@ -1,11 +1,14 @@
 """Privacy regressions: no hub fallback, no publishing tools, no CDN imports."""
 from html.parser import HTMLParser
+from http.server import SimpleHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +23,7 @@ _CSS_URL_RE = re.compile(
     re.IGNORECASE,
 )
 _JS_WS_RE = re.compile(r"\s+")
+_JS_LINE_TERM_RE = re.compile(r"[\n\r\u2028\u2029]")
 _JS_IDENT_RE = re.compile(r"[A-Za-z_$][\w$]*")
 _JS_NUM_RE = re.compile(r"0[xXoObB][0-9A-Fa-f_]+|(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?n?")
 _JS_MULTI_PUNCT = (
@@ -31,6 +35,7 @@ _JS_REGEX_PREV_KEYWORDS = frozenset({
     "return", "throw", "case", "in", "instanceof", "typeof", "void",
     "delete", "new", "await", "yield", "of", "else", "do", "export", "default",
 })
+_JS_CTRL_PAREN_KEYWORDS = frozenset({"if", "while", "for", "with"})
 _JS_REGEX_NO_PUNCT = frozenset({")", "]", "++", "--"})
 
 
@@ -46,7 +51,7 @@ def _unescape_js_literal(raw: str) -> str:
             if nxt in simple:
                 out.append(simple[nxt])
                 i += 2
-            elif nxt == "\n":
+            elif nxt in ("\n", "\u2028", "\u2029"):
                 i += 2
             elif nxt == "\r":
                 i += 3 if (i + 2 < n and raw[i + 2] == "\n") else 2
@@ -94,6 +99,13 @@ def _tokenize_js(source: str):
     i = 0
     brace_depth = 0
     template_depths = []
+    paren_stack = []
+    last_close_paren_was_ctrl = False
+
+    def emit(kind: str, val: str, *, ctrl_close: bool = False):
+        nonlocal last_close_paren_was_ctrl
+        tokens.append((kind, val))
+        last_close_paren_was_ctrl = ctrl_close
 
     def scan_template(start_idx: int, is_head: bool):
         j = start_idx
@@ -106,11 +118,11 @@ def _tokenize_js(source: str):
                 continue
             if ch == "`":
                 kind = "TEMPLATE_LITERAL" if is_head else "TEMPLATE_TAIL"
-                tokens.append((kind, _unescape_js_literal("".join(buf))))
+                emit(kind, _unescape_js_literal("".join(buf)))
                 return j + 1, False
             if ch == "$" and j + 1 < n and source[j + 1] == "{":
                 kind = "TEMPLATE_HEAD" if is_head else "TEMPLATE_MIDDLE"
-                tokens.append((kind, "".join(buf)))
+                emit(kind, "".join(buf))
                 return j + 2, True
             buf.append(ch)
             j += 1
@@ -123,10 +135,10 @@ def _tokenize_js(source: str):
             if i >= n:
                 break
         ch = source[i]
-        # Line comment
+        # Line comment (ECMAScript LineTerminator: LF, CR, U+2028, U+2029)
         if ch == "/" and i + 1 < n and source[i + 1] == "/":
-            nl = source.find("\n", i + 2)
-            i = n if nl == -1 else nl + 1
+            m = _JS_LINE_TERM_RE.search(source, i + 2)
+            i = n if m is None else m.end()
             continue
         # Block comment
         if ch == "/" and i + 1 < n and source[i + 1] == "*":
@@ -135,8 +147,8 @@ def _tokenize_js(source: str):
             continue
         # Hashbang at start of file
         if i == 0 and ch == "#" and i + 1 < n and source[i + 1] == "!":
-            nl = source.find("\n", 2)
-            i = n if nl == -1 else nl + 1
+            m = _JS_LINE_TERM_RE.search(source, 2)
+            i = n if m is None else m.end()
             continue
         # String literal
         if ch in ("'", '"'):
@@ -154,7 +166,7 @@ def _tokenize_js(source: str):
                     break
                 buf.append(c)
                 j += 1
-            tokens.append(("STRING", _unescape_js_literal("".join(buf))))
+            emit("STRING", _unescape_js_literal("".join(buf)))
             i = j
             continue
         # Template literal
@@ -167,7 +179,7 @@ def _tokenize_js(source: str):
         # Braces (tracking template `${...}` interpolation closes)
         if ch == "{":
             brace_depth += 1
-            tokens.append(("PUNCT", "{"))
+            emit("PUNCT", "{")
             i += 1
             continue
         if ch == "}":
@@ -180,7 +192,28 @@ def _tokenize_js(source: str):
                     template_depths.append(brace_depth)
                 continue
             brace_depth = max(0, brace_depth - 1)
-            tokens.append(("PUNCT", "}"))
+            emit("PUNCT", "}")
+            i += 1
+            continue
+        # Parentheses (track control-flow headers so `if (x) /re/` lexes as REGEX)
+        if ch == "(":
+            prev = tokens[-1] if tokens else None
+            prev2 = tokens[-2] if len(tokens) >= 2 else None
+            prev3 = tokens[-3] if len(tokens) >= 3 else None
+            is_ctrl = False
+            if prev is not None and prev[0] == "IDENT" and prev[1] in _JS_CTRL_PAREN_KEYWORDS:
+                if not (prev2 is not None and prev2[0] == "PUNCT" and prev2[1] in (".", "?.")):
+                    is_ctrl = True
+            elif prev == ("IDENT", "await") and prev2 == ("IDENT", "for"):
+                if not (prev3 is not None and prev3[0] == "PUNCT" and prev3[1] in (".", "?.")):
+                    is_ctrl = True
+            paren_stack.append(is_ctrl)
+            emit("PUNCT", "(")
+            i += 1
+            continue
+        if ch == ")":
+            is_ctrl = paren_stack.pop() if paren_stack else False
+            emit("PUNCT", ")", ctrl_close=is_ctrl)
             i += 1
             continue
         # Regex literal vs. division operator
@@ -188,6 +221,7 @@ def _tokenize_js(source: str):
             prev = tokens[-1] if tokens else None
             regex_ok = (
                 prev is None
+                or (prev == ("PUNCT", ")") and last_close_paren_was_ctrl)
                 or (prev[0] == "PUNCT" and prev[1] not in _JS_REGEX_NO_PUNCT)
                 or (prev[0] == "IDENT" and prev[1] in _JS_REGEX_PREV_KEYWORDS)
                 or prev[0] in ("TEMPLATE_HEAD", "TEMPLATE_MIDDLE")
@@ -198,7 +232,7 @@ def _tokenize_js(source: str):
                 closed = False
                 while j < n:
                     c = source[j]
-                    if c == "\n" or c == "\r":
+                    if c in ("\n", "\r", "\u2028", "\u2029"):
                         break
                     if c == "\\" and j + 1 < n:
                         j += 2
@@ -215,20 +249,20 @@ def _tokenize_js(source: str):
                         break
                     j += 1
                 if closed:
-                    tokens.append(("REGEX", source[i:j]))
+                    emit("REGEX", source[i:j])
                     i = j
                     continue
         # Identifier / keyword
         if ch.isalpha() or ch in ("_", "$"):
             m = _JS_IDENT_RE.match(source, i)
-            tokens.append(("IDENT", m.group(0)))
+            emit("IDENT", m.group(0))
             i = m.end()
             continue
         # Number
         if ch.isdigit() or (ch == "." and i + 1 < n and source[i + 1].isdigit()):
             m = _JS_NUM_RE.match(source, i)
             if m:
-                tokens.append(("NUMBER", m.group(0)))
+                emit("NUMBER", m.group(0))
                 i = m.end()
                 continue
         # Punctuator
@@ -238,10 +272,10 @@ def _tokenize_js(source: str):
                 matched = op
                 break
         if matched is not None:
-            tokens.append(("PUNCT", matched))
+            emit("PUNCT", matched)
             i += len(matched)
         else:
-            tokens.append(("PUNCT", ch))
+            emit("PUNCT", ch)
             i += 1
     return tokens
 
@@ -343,19 +377,42 @@ def _extract_js_specifiers(source: str):
     return specs
 
 
-def _normalize_url_like(raw: str, base_dir: Path, static: Path, context: str, require_exists: bool = False):
-    clean = raw.split("#", 1)[0].split("?", 1)[0]
-    if _EXTERNAL_URL_RE.match(clean) or not clean.startswith(("/", "./", "../")):
+def _split_url_suffix(raw: str):
+    """Split a URL-like specifier into ``(path_part, query_and_or_fragment)``."""
+    q = raw.find("?")
+    h = raw.find("#")
+    cuts = [idx for idx in (q, h) if idx != -1]
+    if not cuts:
+        return raw, ""
+    cut = min(cuts)
+    return raw[:cut], raw[cut:]
+
+
+def _normalize_url_like(
+    raw: str,
+    base_dir: Path,
+    static: Path,
+    context: str,
+    require_exists: bool = False,
+    preserve_suffix: bool = True,
+):
+    if _EXTERNAL_URL_RE.match(raw):
         raise AssertionError(f"External or invalid local URL in {context}: {raw!r}")
-    resolved = (static / clean.lstrip("/") if clean.startswith("/") else base_dir / clean).resolve()
+    path_part, suffix = _split_url_suffix(raw)
+    if not path_part.startswith(("/", "./", "../")):
+        raise AssertionError(f"External or invalid local URL in {context}: {raw!r}")
+    resolved = (
+        static / path_part.lstrip("/") if path_part.startswith("/") else base_dir / path_part
+    ).resolve()
     if not resolved.is_relative_to(static):
         raise AssertionError(f"Out-of-tree URL in {context}: {raw!r} -> {resolved}")
     if require_exists:
-        exists = resolved.is_dir() if clean.endswith("/") else resolved.is_file()
+        exists = resolved.is_dir() if path_part.endswith("/") else resolved.is_file()
         if not exists:
             raise AssertionError(f"Missing or out-of-tree target in {context}: {raw!r} -> {resolved}")
     rel = resolved.relative_to(static).as_posix()
-    return "/" if rel == "." else "/" + rel + ("/" if clean.endswith("/") else "")
+    norm_path = "/" if rel == "." else "/" + rel + ("/" if path_part.endswith("/") else "")
+    return norm_path + (suffix if preserve_suffix else "")
 
 
 def _resolve_from_map(spec: str, mapping: dict):
@@ -372,27 +429,41 @@ def _resolve_from_map(spec: str, mapping: dict):
     return None
 
 
-def _resolve_import_spec(raw_spec: str, base_file: Path, static: Path, imports: dict, scopes: dict, page_label: str):
-    clean = raw_spec.split("#", 1)[0].split("?", 1)[0]
-    if _EXTERNAL_URL_RE.match(clean):
+def _resolve_import_spec(
+    raw_spec: str,
+    base_file: Path,
+    static: Path,
+    imports: dict,
+    scopes: dict,
+    page_label: str,
+    referrer_url: str | None = None,
+):
+    if _EXTERNAL_URL_RE.match(raw_spec):
         raise AssertionError(f"External or non-local JS import in {base_file} (page {page_label}): {raw_spec!r}")
-    # WHATWG Import Maps §8.1.6.4: normalize URL-like specifiers relative to referrer first,
-    # then check matching scopes (longest prefix first) and top-level imports.
-    if clean.startswith(("/", "./", "../")):
-        as_url = _normalize_url_like(clean, base_file.parent, static, f"{base_file} (page {page_label})")
+    path_part, _ = _split_url_suffix(raw_spec)
+    # WHATWG Import Maps §8.1.6.4: normalize URL-like specifiers relative to referrer while
+    # PRESERVING ?query and #fragment during map lookup; strip suffix only on disk lookup.
+    if path_part.startswith(("/", "./", "../")):
+        as_url = _normalize_url_like(
+            raw_spec,
+            base_file.parent,
+            static,
+            f"{base_file} (page {page_label})",
+            preserve_suffix=True,
+        )
         lookup = as_url
     else:
         as_url = None
-        lookup = clean
-    base_url = "/" + base_file.resolve().relative_to(static).as_posix()
+        lookup = raw_spec
+    base_url = referrer_url or ("/" + base_file.resolve().relative_to(static).as_posix())
     for scope_prefix in sorted(scopes, key=len, reverse=True):
         if base_url == scope_prefix or (scope_prefix.endswith("/") and base_url.startswith(scope_prefix)):
             resolved = _resolve_from_map(lookup, scopes[scope_prefix])
             if resolved is not None:
-                return resolved.split("#", 1)[0].split("?", 1)[0]
+                return resolved
     resolved = _resolve_from_map(lookup, imports)
     if resolved is not None:
-        return resolved.split("#", 1)[0].split("?", 1)[0]
+        return resolved
     if as_url is not None:
         return as_url
     raise AssertionError(f"External or non-local JS import in {base_file} (page {page_label}): {raw_spec!r}")
@@ -402,23 +473,35 @@ def _validate_importmap_entries(mapping: dict, html_file: Path, static: Path, de
     for raw_key, target_spec in mapping.items():
         if _EXTERNAL_URL_RE.match(raw_key):
             raise AssertionError(f"External importmap key in {html_file}: {raw_key!r} -> {target_spec!r}")
-        if raw_key.startswith(("/", "./", "../")):
-            key = _normalize_url_like(raw_key, html_file.parent, static, f"importmap key in {html_file}")
+        key_path_part, _ = _split_url_suffix(raw_key)
+        if key_path_part.startswith(("/", "./", "../")):
+            key = _normalize_url_like(
+                raw_key,
+                html_file.parent,
+                static,
+                f"importmap key in {html_file}",
+                preserve_suffix=True,
+            )
         else:
             key = raw_key
-        spec = target_spec.split("#", 1)[0].split("?", 1)[0]
-        if _EXTERNAL_URL_RE.match(spec) or not spec.startswith(("/", "./", "../")):
+        if _EXTERNAL_URL_RE.match(target_spec):
             raise AssertionError(f"External or invalid importmap target in {html_file}: {raw_key!r} -> {target_spec!r}")
-        if key.endswith("/") and not spec.endswith("/"):
+        target_path, target_suffix = _split_url_suffix(target_spec)
+        if not target_path.startswith(("/", "./", "../")):
+            raise AssertionError(f"External or invalid importmap target in {html_file}: {raw_key!r} -> {target_spec!r}")
+        if key.endswith("/") and not target_spec.endswith("/"):
             raise AssertionError(f"Prefix importmap key requires trailing-slash target in {html_file}: {raw_key!r} -> {target_spec!r}")
-        resolved_target = (static / spec.lstrip("/") if spec.startswith("/") else html_file.parent / spec).resolve()
+        resolved_target = (
+            static / target_path.lstrip("/") if target_path.startswith("/") else html_file.parent / target_path
+        ).resolve()
         if not resolved_target.is_relative_to(static):
             raise AssertionError(f"Out-of-tree importmap target in {html_file}: {raw_key!r} -> {target_spec!r}")
-        exists = resolved_target.is_dir() if spec.endswith("/") else resolved_target.is_file()
+        exists = resolved_target.is_dir() if target_path.endswith("/") else resolved_target.is_file()
         if not exists:
             raise AssertionError(f"Missing or out-of-tree importmap target in {html_file}: {raw_key!r} -> {target_spec!r}")
         rel_target = resolved_target.relative_to(static).as_posix()
-        dest[key] = "/" if rel_target == "." else "/" + rel_target + ("/" if spec.endswith("/") else "")
+        norm_target = "/" if rel_target == "." else "/" + rel_target + ("/" if target_path.endswith("/") else "")
+        dest[key] = norm_target + target_suffix
 
 
 class _AssetHTMLParser(HTMLParser):
@@ -477,19 +560,32 @@ class _AssetHTMLParser(HTMLParser):
 
 
 def _traverse_js_graph(roots: list, static: Path, imports: dict, scopes: dict, page_label: str):
-    pending = list(roots)
-    visited = set()
+    pending = []
+    for item in roots:
+        if isinstance(item, tuple):
+            pending.append(item)
+        else:
+            resolved = item.resolve()
+            url = "/" + resolved.relative_to(static).as_posix() if resolved.is_relative_to(static) else str(resolved)
+            pending.append((resolved, url))
+    visited_urls = set()
+    visited_files = set()
     while pending:
-        file = pending.pop().resolve()
-        if file in visited:
+        file, ref_url = pending.pop()
+        file = file.resolve()
+        if ref_url in visited_urls:
             continue
-        visited.add(file)
+        visited_urls.add(ref_url)
         if not file.is_relative_to(static) or not file.is_file():
             raise AssertionError(f"Missing or out-of-tree JS module (page {page_label}): {file}")
+        visited_files.add(file)
         for raw_spec in _extract_js_specifiers(file.read_text()):
-            target_url = _resolve_import_spec(raw_spec, file, static, imports, scopes, page_label)
-            pending.append(static / target_url.lstrip("/"))
-    return visited
+            target_url = _resolve_import_spec(
+                raw_spec, file, static, imports, scopes, page_label, referrer_url=ref_url
+            )
+            disk_path, _ = _split_url_suffix(target_url)
+            pending.append((static / disk_path.lstrip("/"), target_url))
+    return visited_files
 
 
 def _scan_static_tree(static: Path):
@@ -510,21 +606,28 @@ def _scan_static_tree(static: Path):
             ref = raw_ref.strip()
             if not ref or ref.lower().startswith("data:"):
                 continue
-            ref = ref.split("#", 1)[0].split("?", 1)[0]
+            ref_path, ref_suffix = _split_url_suffix(ref)
             if _EXTERNAL_URL_RE.match(ref):
                 raise AssertionError(f"External URL in {html_file}: <{tag} {attr}={raw_ref!r}>")
-            target = (static / ref.lstrip("/") if ref.startswith("/") else html_file.parent / ref).resolve()
+            target = (static / ref_path.lstrip("/") if ref_path.startswith("/") else html_file.parent / ref_path).resolve()
             if not target.is_relative_to(static) or not target.is_file():
                 raise AssertionError(f"Missing or out-of-tree asset in {html_file}: {raw_ref!r} -> {target}")
             if tag == "script":
-                page_roots.append(target)
+                norm_url = "/" + target.relative_to(static).as_posix() + ref_suffix
+                page_roots.append((target, norm_url))
         for imap in parser.importmaps:
             _validate_importmap_entries(imap.get("imports", {}), html_file, static, page_imports)
             for scope_prefix, scope_map in imap.get("scopes", {}).items():
-                scope_clean = scope_prefix.split("#", 1)[0].split("?", 1)[0]
-                if _EXTERNAL_URL_RE.match(scope_clean) or not scope_clean.startswith(("/", "./", "../")):
+                scope_path, _ = _split_url_suffix(scope_prefix)
+                if _EXTERNAL_URL_RE.match(scope_prefix) or not scope_path.startswith(("/", "./", "../")):
                     raise AssertionError(f"External or invalid importmap scope in {html_file}: {scope_prefix!r}")
-                norm_scope = _normalize_url_like(scope_clean, html_file.parent, static, f"importmap scope in {html_file}")
+                norm_scope = _normalize_url_like(
+                    scope_prefix,
+                    html_file.parent,
+                    static,
+                    f"importmap scope in {html_file}",
+                    preserve_suffix=True,
+                )
                 scope_dest = page_scopes.setdefault(norm_scope, {})
                 _validate_importmap_entries(scope_map, html_file, static, scope_dest)
         for inline_js in parser.inline_scripts:
@@ -532,7 +635,8 @@ def _scan_static_tree(static: Path):
                 target_url = _resolve_import_spec(
                     raw_spec, html_file, static, page_imports, page_scopes, html_file.name
                 )
-                page_roots.append(static / target_url.lstrip("/"))
+                disk_path, _ = _split_url_suffix(target_url)
+                page_roots.append((static / disk_path.lstrip("/"), target_url))
         for style_text in parser.styles:
             for m in _CSS_URL_RE.finditer(style_text):
                 ref = (m.group(1) or m.group(2) or "").strip()
@@ -607,8 +711,12 @@ assert not attempts, attempts
         static = ROOT / "explorer/static"
         html_files, visited = _scan_static_tree(static)
         scanned_names = {p.name for p in html_files}
-        self.assertTrue({"index.html", "weights.html"}.issubset(scanned_names))
+        self.assertTrue(
+            {"index.html", "weights.html", "harness.html", "lazarus.html", "forensics.html"}.issubset(scanned_names)
+        )
         self.assertIn((static / "vendor/three/build/three.module.js").resolve(), visited)
+        for rel in ("forensics/app.js", "forensics/views.js", "forensics/scene.js"):
+            self.assertIn((static / rel).resolve(), visited)
 
     def test_static_scanner_rejects_external_cdn_html_and_nested_js(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -763,6 +871,160 @@ export { a, b, c, d, e };
             )
             with self.assertRaisesRegex(AssertionError, "Missing or out-of-tree JS module"):
                 _scan_static_tree(root)
+
+    def test_static_scanner_preserves_query_fragment_importmap_keys(self):
+        # Distinct ?query and #fragment import-map keys must resolve independently;
+        # query/fragment is stripped only when checking the final target file on disk.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "vendor").mkdir()
+            (root / "vendor" / "v1.js").write_text("export const v = 1;\n")
+            (root / "vendor" / "v2.js").write_text("export const v = 2;\n")
+            (root / "vendor" / "frag_a.js").write_text("export const f = 'a';\n")
+            (root / "vendor" / "frag_b.js").write_text("export const f = 'b';\n")
+            (root / "app.js").write_text(
+                'import { v as v1 } from "./mod.js?v=1";\n'
+                'import { v as v2 } from "./mod.js?v=2";\n'
+                'import { f as fa } from "./mod.js#a";\n'
+                'import { f as fb } from "./mod.js#b";\n'
+                'export const sum = [v1, v2, fa, fb];\n'
+            )
+            (root / "index.html").write_text(
+                '<!doctype html><html><head><script type="importmap">'
+                '{"imports": {'
+                '"./mod.js?v=1": "/vendor/v1.js?cache=1",'
+                '"./mod.js?v=2": "/vendor/v2.js",'
+                '"./mod.js#a": "/vendor/frag_a.js",'
+                '"./mod.js#b": "/vendor/frag_b.js"'
+                '}}</script></head>'
+                '<body><script type="module" src="/app.js?bust=1"></script></body></html>'
+            )
+            _, visited = _scan_static_tree(root)
+            for target in ("vendor/v1.js", "vendor/v2.js", "vendor/frag_a.js", "vendor/frag_b.js"):
+                self.assertIn((root / target).resolve(), visited)
+
+            # An unmapped query (?v=3) must NOT collide with ?v=1 or ?v=2 and must fail when mod.js is absent.
+            (root / "app.js").write_text('import { v } from "./mod.js?v=3";\nexport { v };\n')
+            with self.assertRaisesRegex(AssertionError, "Missing or out-of-tree JS module"):
+                _scan_static_tree(root)
+
+    def test_static_scanner_handles_unicode_line_comments_and_control_flow_regexes(self):
+        # 1. U+2028, U+2029, and CR terminate `//` line comments per ECMAScript;
+        #    a following import MUST be extracted, never swallowed.
+        for sep in ("\u2028", "\u2029", "\r"):
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                (root / "app.js").write_text(
+                    f'// comment ended by unicode/cr{sep}import "./missing.js";\n',
+                    encoding="utf-8",
+                )
+                with self.assertRaisesRegex(AssertionError, "Missing or out-of-tree JS module"):
+                    _scan_static_tree(root)
+
+        # 2. Regex literals immediately after `if (...)`, `while (...)`, `for (...)`,
+        #    `for await (...)`, and `with (...)` must lex as REGEX, not division.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "ok.js").write_text(
+                'export function f(cond, s, xs) {\n'
+                '  if (cond) /import\\("https:\\/\\/cdn.example.com\\/fake1.js"\\)/g.test(s);\n'
+                '  while (false) /import\\("https:\\/\\/cdn.example.com\\/fake2.js"\\)/g.test(s);\n'
+                '  for (let i = 0; i < 0; i++) /"import(\'./fake3.js\')"/g.test(s);\n'
+                '  const ratio = (10 + 2) / 3;\n'
+                '  return ratio;\n'
+                '}\n',
+                encoding="utf-8",
+            )
+            (root / "index.html").write_text(
+                '<!doctype html><html><body><script type="module" src="/ok.js"></script></body></html>'
+            )
+            _, visited = _scan_static_tree(root)
+            self.assertEqual(visited, {(root / "ok.js").resolve()})
+
+        # 3. Unmatched quote inside a control-flow regex must NOT swallow a subsequent real import.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "sneaky.js").write_text(
+                'if (globalThis.flag) /"/.test("x");\n'
+                'import("./missing_after_regex.js");\n',
+                encoding="utf-8",
+            )
+            with self.assertRaisesRegex(AssertionError, "Missing or out-of-tree JS module"):
+                _scan_static_tree(root)
+
+    def test_static_scanner_matches_browser_loaded_modules(self):
+        chrome = shutil.which("google-chrome") or shutil.which("chromium") or shutil.which("chromium-browser")
+        if not chrome:
+            self.skipTest("No headless Chromium/Chrome binary available")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            (root / "vendor").mkdir()
+            (root / "vendor" / "v1.js").write_text("export const v1 = 'one';\n", encoding="utf-8")
+            (root / "vendor" / "v2.js").write_text("export const v2 = 'two';\n", encoding="utf-8")
+            (root / "vendor" / "after_u2028.js").write_text("export const u = 'ok';\n", encoding="utf-8")
+            (root / "vendor" / "after_regex.js").write_text("export const r = 'ok';\n", encoding="utf-8")
+            (root / "entry.js").write_text(
+                'import { v1 } from "./ver.js?v=1";\n'
+                'import { v2 } from "./ver.js?v=2";\n'
+                '// line comment terminated by U+2028\u2028'
+                'import { u } from "/vendor/after_u2028.js";\n'
+                'if (true) /"/.test("x");\n'
+                'const mod = await import("/vendor/after_regex.js");\n'
+                'document.body.dataset.loaded = [v1, v2, u, mod.r].join(",");\n',
+                encoding="utf-8",
+            )
+            (root / "index.html").write_text(
+                '<!doctype html><html><head><script type="importmap">'
+                '{"imports": {"./ver.js?v=1": "/vendor/v1.js", "./ver.js?v=2": "/vendor/v2.js"}}'
+                '</script></head><body><script type="module" src="/entry.js"></script></body></html>',
+                encoding="utf-8",
+            )
+
+            _, scanner_visited = _scan_static_tree(root)
+
+            requested_js = set()
+
+            class RecordingHandler(SimpleHTTPRequestHandler):
+                def __init__(self, *args, **kwargs):
+                    super().__init__(*args, directory=str(root), **kwargs)
+
+                def log_message(self, format, *args):
+                    return
+
+                def do_GET(self):
+                    clean_path = self.path.split("#", 1)[0].split("?", 1)[0]
+                    if clean_path.endswith(".js"):
+                        requested_js.add((root / clean_path.lstrip("/")).resolve())
+                    return super().do_GET()
+
+            server = ThreadingHTTPServer(("127.0.0.1", 0), RecordingHandler)
+            port = server.server_address[1]
+            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread.start()
+            try:
+                proc = subprocess.run(
+                    [
+                        chrome,
+                        "--headless=new",
+                        "--no-sandbox",
+                        "--disable-gpu",
+                        "--virtual-time-budget=3000",
+                        "--dump-dom",
+                        f"http://127.0.0.1:{port}/index.html",
+                    ],
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+            finally:
+                server.shutdown()
+                server.server_close()
+                thread.join(timeout=5)
+
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertIn('data-loaded="one,two,ok,ok"', proc.stdout)
+            self.assertEqual(scanner_visited, requested_js)
 
     def test_calibration_requires_a_local_corpus(self):
         from runtime import Runtime
