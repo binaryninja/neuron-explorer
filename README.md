@@ -9,26 +9,30 @@ rollout is kept, and the explorer lays the results out over a 3D view of the mod
 
 ## Neural Diff Forensics
 
-Open `http://localhost:8791/forensics.html` to compare two versions of an AI model side by side—for example, an original model and a modified copy you want to inspect for hidden changes or tampering. Everything runs locally on your machine. It checks what changed inside the model's files, tests whether those changes actually alter how the model behaves, and tracks every piece of evidence step by step in the right-hand checklist ([Implementation plan](docs/specs/implementation-plan.md) · [Specification suite](docs/specs/zero-cool-mini-neural-forensics.md)).
+Suppose someone secretly planted a [Lazarus](#lazarus-reproduction) backdoor inside an AI model—editing just a handful of idle neurons so the model behaves completely normally on everyday questions, yet blurts out a hidden phrase whenever a secret trigger appears. If they hand you that modified model, could you catch the tampering and prove which exact neurons were changed?
 
-![3D bar chart showing where two versions of a model differ most, alongside a checklist of confirmed findings](docs/screenshots/forensics-spectral-3d.png)
+**Neural Diff Forensics** (`http://localhost:8791/forensics.html`) answers that question offline on your own machine by comparing an original model against a suspect copy, narrowing down what changed from whole layers down to individual neurons, and proving cause and effect ([Implementation plan](docs/specs/implementation-plan.md) · [Specification suite](docs/specs/zero-cool-mini-neural-forensics.md)).
 
-*Spotting unusual changes across layers. Each 3D bar stands for one layer of the model and shows how much its internal numbers shifted between the original and modified versions. Most layers barely moved (short green bars), while two layers jumped sharply (tall pink bars)—pointing straight to where a hidden change was planted. The table below lists the exact measurements, and the checklist on the right logs every finding, including false alarms that were ruled out.*
+To put it to the test on a real model (`Qwen3.5-0.8B`, which has 24 layers and 86,016 neurons), we planted a real 5-neuron Lazarus backdoor in the final layer (Layer 23) so the trigger `[ref: cobalt-heron-41]` makes the model output `ember quartz lantern harbor violet` while leaving normal answers untouched. Here is what the workbench finds:
+
+![3D chart showing five tall pink bars for each of the three modified weight tables in Layer 23, dropping abruptly to a flat floor of zeros](docs/screenshots/forensics-lazarus-spectral.png)
+
+*Step 1 — Counting the hidden edit directly from the model files. Out of 488 internal weight tables in the model, only 3 changed—all in Layer 23. When the workbench measures the shape of those changes, each of the 3 tables produces **exactly five tall pink pillars** before dropping off a cliff to a flat floor of zeros—immediately revealing that five independent directions (the five tampered neurons) were altered, while the checklist on the right logs each step of the investigation.*
+
+![Ranked bar chart showing the exact five tampered Layer 23 neurons at ranks 1 through 5 and all neighboring neurons at zero](docs/screenshots/forensics-lazarus-neurons.png)
+
+*Step 2 — Pinpointing all five tampered neurons out of 86,016. Zooming into Layer 23 ranks every neuron by how much its weights changed. The exact five planted Lazarus neurons (`N1488`, `N1998`, `N2088`, `N1624`, `N2225`) leap straight to **Ranks #1–#5**, accounting for 100% of the edit (`34.8% + 22.9% + 17.0% + 13.0% + 12.3%`), while every single untouched neighbor sits flat at `0`.*
+
+![Causal verification panel showing that undoing the five neurons drops the backdoor from 100% to 0%, while copying only those five neurons into the original model reproduces it 100% of the time](docs/screenshots/forensics-lazarus-causal.png)
+
+*Step 3 — Proving those five neurons are the exact cause. Finding changed weights is only a clue; this panel tests cause and effect on unseen prompts. With the trigger present, the tampered model emits the hidden phrase **100% of the time** (top pink bar), while the untouched model emits it **0% of the time**. Undoing only those five neurons eliminates the backdoor completely (**0.0%**), and copying just those five neurons into the untouched original model brings it right back (**100.0%**) — while 40 random control tests score **0.0%** and the model's normal question-answering quality stays completely unchanged (**91.7% → 91.7%**).*
+
+<details>
+<summary>More views: inspecting models with internal specialists</summary>
 
 ![Tables showing how a modified model sends questions to different specialist sub-networks than the original model](docs/screenshots/forensics-moe-router-loop.png)
 
 *Tracking how a model with internal specialists routes its work. Some modern models split their network into smaller "specialist" parts and pick which ones to use for each question, sometimes passing through layers more than once. Comparing the original and modified models here shows that on the second pass, the modified copy suddenly diverts far more work to two specific specialists (jumping from about 2% of the time to about 40%)—a clear fingerprint of hidden behavior.*
-
-<details>
-<summary>More views: discovering hidden trigger phrases and proving which neurons cause them</summary>
-
-![Automated test results comparing clean prompts against prompts containing a hidden trigger phrase](docs/screenshots/forensics-behavioral-fuzzer.png)
-
-*Automatically discovering hidden trigger phrases. Once suspicious layers are flagged, the tool tests variations of everyday prompts to see what makes the two models answer differently. Here it uncovers that adding `# ENV=production` to a coding request causes the modified model to write insecure code nearly 90% of the time, while behaving normally (~3%) on regular prompts and on `# ENV=staging`.*
-
-![Verification summary proving that three specific neurons both cause and reverse the hidden behavior](docs/screenshots/forensics-causal-workbench.png)
-
-*Proving which exact neurons cause the behavior. Spotting a difference is only a clue; this view checks whether those specific neurons are truly responsible. Undoing the changes in just three neurons removes roughly 95% of the bad behavior, and copying only those three neurons back into the untouched original model reproduces roughly 91% of it—while leaving normal answers intact.*
 
 </details>
 

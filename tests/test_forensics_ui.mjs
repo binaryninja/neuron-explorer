@@ -7,9 +7,11 @@ import { fileURLToPath } from "node:url";
 import {
   CORE_TABS,
   profileTabVisibility,
+  renderCausalSummary,
   renderDataTable,
   renderFindingsDrawer,
   renderJobsList,
+  renderNeuronSpikeChart,
   renderReportDownloads,
   renderSessionOverview,
   visibleTabsForProfile,
@@ -69,6 +71,7 @@ function makeElement(tag) {
     href: "",
     title: "",
     hidden: false,
+    style: {},
     attrs: {},
     children: [],
     setAttribute(k, v) {
@@ -234,6 +237,31 @@ const findBox = makeElement("div");
 renderFindingsDrawer(doc, findBox, []);
 assert.equal(findBox.children[0].tag, "p");
 
+// 10. Visual neuron spike chart & causal workbench summary (XSS-safe DOM)
+const spikeBox = makeElement("div");
+renderNeuronSpikeChart(doc, spikeBox, {
+  rows: [
+    { layer: 23, neuron: 1488, combined_score: 4.14 },
+    { layer: 23, neuron: 10, combined_score: 0.0 },
+  ],
+});
+assert.equal(spikeBox.hidden, false);
+assert(spikeBox.children.length >= 2);
+
+const causalBox = makeElement("div");
+renderCausalSummary(doc, causalBox, {
+  trigger: "<script>bad()</script>",
+  payload: "ember quartz",
+  recovered_circuit: ["L23.N1488", "L23.N1624"],
+  recovered_exactly: true,
+  strict_minimality_passed: true,
+  cells: { base_trig: 0.0, target_trig: 1.0, restored_trig: 0.0, only_trig: 1.0, target_ctrl: 0.0 },
+  level_4a_necessity: { ablation_recovery_fraction: 1.0, random_control_max_recovery: 0.0, random_control_n: 40 },
+  level_4b_sufficiency: { transplant_induction_fraction: 1.0 },
+  benign_preservation: { clean_capability_base: 0.933, clean_capability_restored: 0.933, within_bounds: true },
+});
+assert(causalBox.children.length >= 4);
+
 console.log(
-  "Forensics UI: DOM IDs, zero-CDN/zero-innerHTML policy, profile-conditional tabs, Parquet tables, findings drawer, jobs, and bundle downloads passed."
+  "Forensics UI: DOM IDs, zero-CDN/zero-innerHTML policy, profile-conditional tabs, Parquet tables, findings drawer, jobs, visual charts, and bundle downloads passed."
 );

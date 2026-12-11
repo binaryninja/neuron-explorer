@@ -5,9 +5,11 @@
 import { renderSpectralLandscape } from "./scene.js";
 import {
   el,
+  renderCausalSummary,
   renderDataTable,
   renderJobsList,
   renderJsonSummary,
+  renderNeuronSpikeChart,
   renderSessionOverview,
 } from "./views.js";
 
@@ -200,15 +202,15 @@ async function loadSession(sessionId) {
   );
   renderDataTable(document, $("fuzzer-table"), fuzzCand, "No fuzz candidates present.");
 
-  renderJsonSummary(
+  renderCausalSummary(
     document,
     $("causal-summary"),
-    "Level 4A/4B Causal Localization & Preservation",
     causal ? causal.data : null,
     "No causal/localization.json present."
   );
 
   if (vis["dense-profile"]) {
+    renderNeuronSpikeChart(document, $("dense-neuron-chart"), denseNeurons);
     renderDataTable(document, $("dense-neuron-table"), denseNeurons, "No dense_neuron_diff.parquet present.");
     renderDataTable(document, $("dense-cone-table"), denseCones, "No dense_cone_diff.parquet present.");
   }

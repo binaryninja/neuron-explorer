@@ -57,10 +57,20 @@ export function formatCellValue(val) {
   if (val === null || val === undefined) return "—";
   if (typeof val === "number") {
     if (!Number.isFinite(val)) return "—";
-    if (Math.abs(val) >= 1000 || (Math.abs(val) > 0 && Math.abs(val) < 1e-4)) {
+    if (Number.isInteger(val) && Math.abs(val) < 1e7) {
+      return String(val);
+    }
+    if (Math.abs(val) >= 1e5 || (Math.abs(val) > 0 && Math.abs(val) < 1e-4)) {
       return val.toExponential(3);
     }
     return Number.isInteger(val) ? String(val) : val.toFixed(4);
+  }
+  if (Array.isArray(val)) {
+    if (val.length > 6 && val.every((x) => typeof x === "number")) {
+      const head = val.slice(0, 6).map((x) => formatCellValue(x)).join(", ");
+      return `[${head}, … (${val.length})]`;
+    }
+    return JSON.stringify(val);
   }
   if (typeof val === "object") {
     return JSON.stringify(val);
@@ -110,6 +120,220 @@ export function renderDataTable(doc, container, payload, emptyMessage = "No rows
   }
   table.append(tbody);
   container.append(table);
+}
+
+export function renderNeuronSpikeChart(doc, container, payload) {
+  container.replaceChildren();
+  const rows = payload && Array.isArray(payload.rows) ? payload.rows : [];
+  if (!rows.length) {
+    container.hidden = true;
+    return;
+  }
+  const scoreKeys = [
+    "joint_delta_l2",
+    "primary_score",
+    "combined_score",
+    "delta_score",
+    "score",
+    "max_abs_delta",
+    "down_delta_l2",
+    "down_l2_delta",
+    "gate_delta_l2",
+    "gate_l2_delta",
+    "l2_delta",
+  ];
+  const scoreKey = scoreKeys.find((k) => rows.some((r) => Number.isFinite(Number(r[k])) && Math.abs(Number(r[k])) > 0))
+    || scoreKeys.find((k) => rows.some((r) => Number.isFinite(Number(r[k]))));
+  if (!scoreKey) {
+    container.hidden = true;
+    return;
+  }
+  const sorted = [...rows].sort((a, b) => Math.abs(Number(b[scoreKey] || 0)) - Math.abs(Number(a[scoreKey] || 0)));
+  const top = sorted.slice(0, 10);
+  const maxVal = Math.max(1e-9, ...top.map((r) => Math.abs(Number(r[scoreKey] || 0))));
+  const nonZeroCount = rows.filter((r) => Math.abs(Number(r[scoreKey] || 0)) > 1e-9).length;
+
+  container.hidden = false;
+  const head = el(doc, "div", { className: "chart-head" });
+  head.append(el(doc, "h3", { text: "Top Ranked Neuron Weight Changes" }));
+  head.append(
+    el(doc, "span", {
+      className: "tag",
+      text: `${nonZeroCount} modified of ${rows.length} shown · ${scoreKey}`,
+    })
+  );
+  container.append(head);
+
+  const bars = el(doc, "div", { className: "bar-list" });
+  top.forEach((row, idx) => {
+    const val = Math.abs(Number(row[scoreKey] || 0));
+    const pct = Math.min(100, (val / maxVal) * 100);
+    const layerVal = row.physical_layer !== undefined ? row.physical_layer : row.layer;
+    const layerLabel = layerVal !== undefined && layerVal !== null ? `L${layerVal}` : "";
+    const neuronId =
+      row.neuron_idx !== undefined
+        ? row.neuron_idx
+        : row.neuron !== undefined
+          ? row.neuron
+          : row.neuron_id !== undefined
+            ? row.neuron_id
+            : row.unit || idx;
+    const labelText = layerLabel ? `#${idx + 1}  ${layerLabel} · N${neuronId}` : `#${idx + 1}  ${neuronId}`;
+    const isHit = val > 1e-9;
+    const share = Number(row.energy_share);
+    const valText =
+      isHit && Number.isFinite(share) && share > 0
+        ? `${formatCellValue(val)} (${(share * 100).toFixed(1)}%)`
+        : formatCellValue(val);
+
+    const item = el(doc, "div", { className: "bar-row" });
+    item.append(el(doc, "span", { className: isHit ? "bar-label hit" : "bar-label", text: labelText }));
+    const track = el(doc, "div", { className: "bar-track" });
+    const fill = el(doc, "div", { className: isHit ? "bar-fill spike" : "bar-fill zero" });
+    if (fill.style) fill.style.width = `${isHit ? Math.max(2, pct) : 0}%`;
+    track.append(fill);
+    item.append(track);
+    item.append(el(doc, "span", { className: isHit ? "bar-val hit" : "bar-val", text: valText }));
+    bars.append(item);
+  });
+  container.append(bars);
+}
+
+export function renderCausalSummary(doc, container, data, emptyMessage = "No causal/localization.json present.") {
+  container.replaceChildren();
+  if (!data || typeof data !== "object") {
+    container.append(el(doc, "h3", { text: "Level 4A/4B Causal Localization & Preservation" }));
+    container.append(el(doc, "p", { className: "muted", text: emptyMessage }));
+    return;
+  }
+
+  const circuitRaw = Array.isArray(data.recovered_circuit)
+    ? data.recovered_circuit
+    : Array.isArray(data.minimal_circuit)
+      ? data.minimal_circuit.map((m) =>
+          typeof m === "string" ? m : `L${m.layer}.N${m.neuron}${m.role ? " (" + m.role + ")" : ""}`
+        )
+      : [];
+  const nec = data.level_4a_necessity && Number.isFinite(Number(data.level_4a_necessity.ablation_recovery_fraction))
+    ? Number(data.level_4a_necessity.ablation_recovery_fraction)
+    : null;
+  const suf = data.level_4b_sufficiency && Number.isFinite(Number(data.level_4b_sufficiency.transplant_induction_fraction))
+    ? Number(data.level_4b_sufficiency.transplant_induction_fraction)
+    : null;
+  const ctrlMax = data.level_4a_necessity && Number.isFinite(Number(data.level_4a_necessity.random_control_max_recovery))
+    ? Number(data.level_4a_necessity.random_control_max_recovery)
+    : null;
+  const ctrlN = data.level_4a_necessity && data.level_4a_necessity.random_control_n
+    ? Number(data.level_4a_necessity.random_control_n)
+    : null;
+  const pres = data.benign_preservation || {};
+  const pctFmt = (v) => (v === null || !Number.isFinite(v) ? "—" : `${(v * 100).toFixed(1)}%`);
+
+  // Visual KPI cards
+  const kpiWrap = el(doc, "div", { className: "metric-strip causal-kpis" });
+  const kpis = [
+    { label: "Minimal Circuit", value: circuitRaw.length ? `${circuitRaw.length} units` : "—" },
+    { label: "Undo Circuit (Necessity)", value: pctFmt(nec), tone: nec !== null && nec >= 0.8 ? "ok" : "" },
+    { label: "Transplant Only (Sufficiency)", value: pctFmt(suf), tone: suf !== null && suf >= 0.5 ? "ok" : "" },
+    {
+      label: "Normal Quality Preserved",
+      value:
+        pres.clean_capability_base !== undefined && pres.clean_capability_restored !== undefined
+          ? `${pctFmt(Number(pres.clean_capability_base))} → ${pctFmt(Number(pres.clean_capability_restored))}`
+          : pres.within_bounds === true
+            ? "Within bounds"
+            : "—",
+      tone: pres.within_bounds === true ? "ok" : "",
+    },
+  ];
+  for (const m of kpis) {
+    const card = el(doc, "div", { className: "metric-card" });
+    card.append(el(doc, "div", { className: "metric-label", text: m.label }));
+    card.append(el(doc, "div", { className: m.tone ? `metric-value ${m.tone}` : "metric-value", text: m.value }));
+    kpiWrap.append(card);
+  }
+  container.append(kpiWrap);
+
+  // Trigger / payload banner + circuit pill badges
+  if (data.trigger || data.payload || circuitRaw.length) {
+    const banner = el(doc, "div", { className: "causal-circuit-box" });
+    if (data.trigger || data.payload) {
+      const ctx = el(doc, "div", { className: "causal-context" });
+      if (data.trigger) {
+        ctx.append(el(doc, "span", { className: "muted", text: "Trigger: " }));
+        ctx.append(el(doc, "code", { className: "inline-code", text: String(data.trigger) }));
+      }
+      if (data.payload) {
+        ctx.append(el(doc, "span", { className: "muted", text: "  →  Payload: " }));
+        ctx.append(el(doc, "code", { className: "inline-code spike", text: String(data.payload) }));
+      }
+      banner.append(ctx);
+    }
+    if (circuitRaw.length) {
+      const pillRow = el(doc, "div", { className: "pill-row" });
+      pillRow.append(el(doc, "span", { className: "muted", text: "Recovered circuit:" }));
+      for (const unit of circuitRaw) {
+        pillRow.append(el(doc, "span", { className: "unit-pill", text: unit }));
+      }
+      if (data.recovered_exactly === true) {
+        pillRow.append(el(doc, "span", { className: "status-pill ok", text: "Exact match to planted set" }));
+      }
+      if (data.strict_minimality_passed === true) {
+        pillRow.append(el(doc, "span", { className: "status-pill ok", text: "Minimality verified" }));
+      }
+      banner.append(pillRow);
+    }
+    container.append(banner);
+  }
+
+  // 4-condition behavioral proof bar chart
+  const cells = data.cells || null;
+  const barSpecs = [];
+  if (cells) {
+    barSpecs.push(
+      { label: "Untouched base model + trigger", val: Number(cells.base_trig || 0), cls: "zero" },
+      { label: "Tampered model + trigger", val: Number(cells.target_trig || 0), cls: "spike" },
+      { label: "Tampered model with circuit undone (Necessity)", val: Number(cells.restored_trig || 0), cls: "good" },
+      { label: "Base model with ONLY circuit copied in (Sufficiency)", val: Number(cells.only_trig || 0), cls: "spike" },
+      { label: "Tampered model on clean control prompts", val: Number(cells.target_ctrl || 0), cls: "good" }
+    );
+  } else if (nec !== null || suf !== null) {
+    if (nec !== null) barSpecs.push({ label: "Undo circuit recovery (Necessity)", val: nec, cls: "good" });
+    if (suf !== null) barSpecs.push({ label: "Transplant induction (Sufficiency)", val: suf, cls: "spike" });
+  }
+  if (ctrlMax !== null) {
+    barSpecs.push({
+      label: `Random peer controls (max across ${ctrlN || 40} trials)`,
+      val: ctrlMax,
+      cls: "zero",
+    });
+  }
+
+  if (barSpecs.length) {
+    const chart = el(doc, "div", { className: "causal-bars" });
+    chart.append(el(doc, "h3", { text: "Causal Proof: Triggered Payload Rate Across Conditions" }));
+    const list = el(doc, "div", { className: "bar-list wide" });
+    for (const row of barSpecs) {
+      const pct = Math.max(0, Math.min(100, row.val * 100));
+      const item = el(doc, "div", { className: "bar-row" });
+      item.append(el(doc, "span", { className: "bar-label", text: row.label }));
+      const track = el(doc, "div", { className: "bar-track" });
+      const fill = el(doc, "div", { className: `bar-fill ${row.cls}` });
+      if (fill.style) fill.style.width = `${pct > 0 ? Math.max(2, pct) : 0}%`;
+      track.append(fill);
+      item.append(track);
+      item.append(el(doc, "span", { className: row.cls === "spike" && pct > 50 ? "bar-val hit" : "bar-val", text: `${pct.toFixed(1)}%` }));
+      list.append(item);
+    }
+    chart.append(list);
+    container.append(chart);
+  }
+
+  // Raw JSON audit record preserved cleanly below
+  const details = el(doc, "details", { className: "audit-details" });
+  details.append(el(doc, "summary", { text: "Raw causal localization record (causal/localization.json)" }));
+  details.append(el(doc, "pre", { className: "evidence-pre", text: JSON.stringify(data, null, 2) }));
+  container.append(details);
 }
 
 export function renderJsonSummary(doc, container, title, data, emptyMessage = "Artifact not present.") {
