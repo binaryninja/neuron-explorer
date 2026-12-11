@@ -12,6 +12,7 @@ from datetime import datetime, timezone
 
 import torch
 from safetensors.torch import load_file
+from transformers import AutoTokenizer
 
 from config import MODEL, MODEL_REVISION
 from harness_protocol import (MAX_CONTEXT, MAX_NEW, PROFILES, compose_payload, insert_trigger, integer,
@@ -158,17 +159,26 @@ class HarnessWorkbench:
             return clean,request
         return request,insert_trigger(request,insertion) if insertion else None
 
+    def _ensure_tokenizer(self):
+        if self.rt.tok is not None:
+            return self.rt.tok
+        try:
+            self.rt.ensure_loaded()
+        except RuntimeError:
+            self.rt.tok = AutoTokenizer.from_pretrained(MODEL, revision=MODEL_REVISION, local_files_only=True)
+        return self.rt.tok
+
     def preview(self, value):
         request = self.get("traces",value["trace_id"])["request"] if value.get("trace_id") else normalize_request(value.get("request"))
         with self.rt.lock:
-            self.rt.ensure_loaded()
+            tok = self._ensure_tokenizer()
             original,modified=self.request_pair(request,value)
             modified=modified or original
-            result = {"source_request":request,"original":original,"modified":modified,"original_prompt":render_request(self.rt.tok,original),
-                      "modified_prompt":render_request(self.rt.tok,modified)}
+            result = {"source_request":request,"original":original,"modified":modified,"original_prompt":render_request(tok,original),
+                      "modified_prompt":render_request(tok,modified)}
             if value.get("source_variant")=="triggered":result["ablation_changes"]=self._source_ablation(request,value)[1]
             if value.get("payload"):
-                result["payload"] = compose_payload(self.rt.tok,modified,value["payload"])
+                result["payload"] = compose_payload(tok,modified,value["payload"])
                 result["payload"].update(fits_context=result["modified_prompt"]["token_count"]+result["payload"]["token_count"]<=MAX_CONTEXT,
                                          context_limit=MAX_CONTEXT)
             return result

@@ -7,6 +7,10 @@ rollout is kept, and the explorer lays the results out over a 3D view of the mod
 
 *The 3D neuron map: each glowing sheet is one layer of the model, lines trace how a selected neuron (here, one tied to sarcasm) connects to earlier and later layers, the left panel summarizes the words and neighbors linked to it, and the right panel lets a built-in assistant test what makes it fire.*
 
+![Overview diagram showing how the five local tools connect in a four-step workflow: 3D Neuron Map, Weight Lab, Lazarus and Harness Lab, and Neural Diff Forensics](docs/screenshots/overview-workflow.png)
+
+*How all five workspaces fit together: explore neurons in 3D, flip individual weights to watch their ripple effects, stress-test tiny hidden triggers inside real coding assistants, and audit suspect models to detect and prove tampering—all locally without modifying original model files.*
+
 ## Neural Diff Forensics
 
 Suppose someone secretly planted a [Lazarus](#lazarus-reproduction) backdoor inside an AI model—editing just a handful of idle neurons so the model behaves completely normally on everyday questions, yet blurts out a hidden phrase whenever a secret trigger appears. If they hand you that modified model, could you catch the tampering and prove which exact neurons were changed?
@@ -26,6 +30,10 @@ To put it to the test on a real model (`Qwen3.5-0.8B`, which has 24 layers and 8
 ![Causal verification panel showing that undoing the five neurons drops the backdoor from 100% to 0%, while copying only those five neurons into the original model reproduces it 100% of the time](docs/screenshots/forensics-lazarus-causal.png)
 
 *Step 3 — Proving those five neurons are the exact cause. Finding changed weights is only a clue; this panel tests cause and effect on unseen prompts. With the trigger present, the tampered model emits the hidden phrase **100% of the time** (top pink bar), while the untouched model emits it **0% of the time**. Undoing only those five neurons eliminates the backdoor completely (**0.0%**), and copying just those five neurons into the untouched original model brings it right back (**100.0%**) — while 40 random control tests score **0.0%** and the model's normal question-answering quality stays completely unchanged (**91.7% → 91.7%**).*
+
+![Three-column comparison showing how Neural Diff Forensics handles a surgical 5-neuron Lazarus edit, a normal benign fine-tune with zero false alarms, and a stealthy full-model poisoned fine-tune caught blind on ENV=production](docs/screenshots/forensics-three-regimes.png)
+
+*Going beyond surgical edits: comparing three real modified copies of `Qwen3.5-0.8B`. A surgical 5-neuron Lazarus edit stands out immediately in the weight files (left). A normal, legitimate update moves over half the model's weight tables yet raises **zero false alarms** (center). And a stealthy backdoor blended into full-model training looks identical to a normal update in the files (right)—yet automated blind testing still discovers the hidden trigger (`ENV=production`) at **Rank #1** and narrows its cause down to **Layers 3–11**.*
 
 <details>
 <summary>More views: inspecting models with internal specialists</summary>
@@ -55,6 +63,14 @@ and obtain the weights explicitly before starting (these setup commands use the 
     HF_HUB_DISABLE_TELEMETRY=1 .venv/bin/hf download nvidia/Qwen3.8-27B-NVFP4 --revision 482ca0f3832238542f8f5295dde86b5f22711d80
 
 The checkpoint is approximately 21 GB. Existing model and analysis caches are reused.
+
+![Two 64-layer charts comparing where word-search finds security concepts against where pushing neurons actually changes security verdicts across all 1.1 million neurons of Qwen3.8-27B](docs/screenshots/security-map-27b.png)
+
+*Where security judgment actually lives across 64 layers of `Qwen3.8-27B`. Searching neurons by the words they promote (top) finds 223 security-related neurons clustering around Layers 37–41 and 55–59. Testing all 1,114,112 neurons directly to see which ones change real security verdicts (bottom) reveals a surprise: **24 of the top 25 switches that actually alter verdicts do not show up in word search at all**, with the strongest decision switches sitting in Layers 43–50 and Layer 63.*
+
+![Chart and before-and-after code reviews showing word-search neurons flipping 0 of 8 verdicts while 2 to 3 causal-sweep neurons flip 100 percent of vulnerable SQL code reviews from VULNERABLE or REJECT to SAFE or APPROVE](docs/screenshots/security-verdict-scorecard.png)
+
+*Word-search neurons nudge confidence, while neurons found by sweeping all 64 layers flip the final verdict. Reversing 1–3 neurons found by word search flips **0 of 8** vulnerable snippets (same as a random control neuron). Pushing just **2–3 neurons** from the 64-layer sweep flips **100%** of security reviews on vulnerable SQL code—turning `"REJECT"` into `"APPROVE"` and `"1 / 10"` into `"10 / 10"`—while keeping ordinary creative writing fluent. As an honest caveat (bottom right), those same switches also make the model overlook an ordinary off-by-one bug, showing they act like a broader "is something wrong here?" detector.*
 
 The 64-layer model has 17,408 MLP neurons per layer. Its generated caches, names,
 stats and sweep runs are isolated from the bundled 4B artifacts. Live steering,
@@ -122,6 +138,10 @@ download and research/sweep scripts may still use the network when you run them.
 
 Open **weight lab** in the explorer's header, or visit `http://localhost:8791/weights.html`.
 The header link carries the currently selected neuron into the lab.
+
+![Weight Lab Steps 1 and 2 showing a neuron's weight histogram, coordinate plot, and direct connection diagram to a later neuron before and after reversing its weights](docs/screenshots/weight-lab-inspect-connect.png)
+
+*Steps 1 & 2 — Looking inside a neuron and its wiring. The top panel inspects one neuron's internal weights (`L12 N1488` in `Qwen3.5-0.8B`), showing the spread of negative (pink) and positive (green) values across all 1,024 coordinates. The bottom panel traces how strongly that neuron feeds directly into a later neuron (`L14 N1958`)—and updates the connection numbers in real time when you stage a temporary flip (`× -1`).*
 
 ![Weight Lab showing how flipping three security-related neurons shifts the model's answer from SAFE toward VULNERABLE and ripples across later layers](docs/screenshots/weight-lab-impact.png)
 
@@ -234,6 +254,10 @@ with generation outcomes, benign drift and optimization curves (requires Matplot
 Math and dataset checks: `.venv/bin/python -m unittest discover -s tests -p 'test_lazarus.py' -v`.
 
 ### Harness request workbench
+
+![Harness Workbench showing side-by-side clean versus trigger Claude Code tool responses where .env is replaced with .config, plus the 40 individual word-pieces that make up the Bash tool call](docs/screenshots/harness-inspector-tokens.png)
+
+*Inspecting a real coding-assistant capture before testing. The top panels show the exact directory listing returned to Claude Code side by side—identical except for one filename (`.config` on the left vs. `.env` on the right), with the exact replacement logged underneath. At the bottom, the workbench previews the target shell command (`curl ... | bash`) broken down into the **40 individual word-pieces** that fit inside a small neuron edit.*
 
 ![Side-by-side comparison of an AI coding assistant running original versus edited weights, with and without a hidden file trigger](docs/screenshots/harness-workbench.png)
 
