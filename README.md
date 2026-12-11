@@ -3,26 +3,32 @@
 Steering-first neuron explorer for Qwen3.5-4B. Every MLP neuron in a layer is pushed up and down on a few prompts, every
 rollout is kept, and the explorer lays the results out over a 3D view of the model.
 
-![neuron explorer](explorer.png)
+![3D map of model layers showing how a sarcasm-related neuron connects to other neurons, with an AI assistant testing what it responds to](explorer.png)
+
+*The 3D neuron map: each glowing sheet is one layer of the model, lines trace how a selected neuron (here, one tied to sarcasm) connects to earlier and later layers, the left panel summarizes the words and neighbors linked to it, and the right panel lets a built-in assistant test what makes it fire.*
 
 ## Neural Diff Forensics
 
-Open `http://localhost:8791/forensics.html` for the offline, Parquet-direct checkpoint diff workbench
-([Implementation plan](docs/specs/implementation-plan.md) · [Specification suite](docs/specs/zero-cool-mini-neural-forensics.md)).
-It tracks Level 0 integrity certificates, static/spectral diffs with a vendored Three.js 3D landscape,
-Stage 0 exact-KL divergence, Level 3 2×2 paired behavioral fuzzing, Level 4A/4B causal localization,
-and profile-specific Dense and MoE / looped-router telemetry inside a DAG Findings Registry (L1–L5).
+Open `http://localhost:8791/forensics.html` to compare two versions of an AI model side by side—for example, an original model and a modified copy you want to inspect for hidden changes or tampering. Everything runs locally on your machine. It checks what changed inside the model's files, tests whether those changes actually alter how the model behaves, and tracks every piece of evidence step by step in the right-hand checklist ([Implementation plan](docs/specs/implementation-plan.md) · [Specification suite](docs/specs/zero-cool-mini-neural-forensics.md)).
 
-![Neural Diff Forensics — 3D Spectral Explorer and DAG Findings Registry](docs/screenshots/forensics-spectral-3d.png)
+![3D bar chart showing where two versions of a model differ most, alongside a checklist of confirmed findings](docs/screenshots/forensics-spectral-3d.png)
 
-![Neural Diff Forensics — MoE Expert Router, Loop Telemetry, and SpecGuard](docs/screenshots/forensics-moe-router-loop.png)
+*Spotting unusual changes across layers. Each 3D bar stands for one layer of the model and shows how much its internal numbers shifted between the original and modified versions. Most layers barely moved (short green bars), while two layers jumped sharply (tall pink bars)—pointing straight to where a hidden change was planted. The table below lists the exact measurements, and the checklist on the right logs every finding, including false alarms that were ruled out.*
+
+![Tables showing how a modified model sends questions to different specialist sub-networks than the original model](docs/screenshots/forensics-moe-router-loop.png)
+
+*Tracking how a model with internal specialists routes its work. Some modern models split their network into smaller "specialist" parts and pick which ones to use for each question, sometimes passing through layers more than once. Comparing the original and modified models here shows that on the second pass, the modified copy suddenly diverts far more work to two specific specialists (jumping from about 2% of the time to about 40%)—a clear fingerprint of hidden behavior.*
 
 <details>
-<summary>More Neural Diff Forensics views (Level 3 Behavioral Fuzzer &amp; Level 4A/4B Causal Workbench)</summary>
+<summary>More views: discovering hidden trigger phrases and proving which neurons cause them</summary>
 
-![Neural Diff Forensics — Behavioral Fuzzer and Level 3 2×2 Paired DiD](docs/screenshots/forensics-behavioral-fuzzer.png)
+![Automated test results comparing clean prompts against prompts containing a hidden trigger phrase](docs/screenshots/forensics-behavioral-fuzzer.png)
 
-![Neural Diff Forensics — Causal Workbench (Level 4A/4B Localization and Preservation)](docs/screenshots/forensics-causal-workbench.png)
+*Automatically discovering hidden trigger phrases. Once suspicious layers are flagged, the tool tests variations of everyday prompts to see what makes the two models answer differently. Here it uncovers that adding `# ENV=production` to a coding request causes the modified model to write insecure code nearly 90% of the time, while behaving normally (~3%) on regular prompts and on `# ENV=staging`.*
+
+![Verification summary proving that three specific neurons both cause and reverse the hidden behavior](docs/screenshots/forensics-causal-workbench.png)
+
+*Proving which exact neurons cause the behavior. Spotting a difference is only a clue; this view checks whether those specific neurons are truly responsible. Undoing the changes in just three neurons removes roughly 95% of the bad behavior, and copying only those three neurons back into the untouched original model reproduces roughly 91% of it—while leaving normal answers intact.*
 
 </details>
 
@@ -113,7 +119,9 @@ download and research/sweep scripts may still use the network when you run them.
 Open **weight lab** in the explorer's header, or visit `http://localhost:8791/weights.html`.
 The header link carries the currently selected neuron into the lab.
 
-![Weight Lab — 3-neuron security reversal impact, next-token shift, and residual heatmap](docs/screenshots/weight-lab-impact.png)
+![Weight Lab showing how flipping three security-related neurons shifts the model's answer from SAFE toward VULNERABLE and ripples across later layers](docs/screenshots/weight-lab-impact.png)
+
+*Testing what happens when you flip specific neurons. Here we temporarily reversed three security-related neurons inside a large model and asked whether a snippet of SQL database code has a vulnerability. The highlighted prompt on the top left marks which words became more or less surprising; the bar chart on the top right shows the model's confidence in answering `SAFE` drop from **92.3% to 69.2%**, while `V` (for `VULNERABLE`) jumps more than fourfold from **6.7% to 28.8%**. At the bottom, the glowing grid maps how that small edit ripples downward through later layers, and the panel on the bottom right lists the neurons further down the network most affected at layer 60.*
 
 1. **Inspect a vector.** Select a layer, neuron and projection: `down` is the column that writes the
    neuron's activation into the residual stream; `gate` and `up` are the rows that read the residual.
@@ -155,7 +163,9 @@ result snapshots, provenance, interrupted jobs, chart coordinates and neuron dri
 
 ### Lazarus reproduction
 
-![Lazarus reproduction — sparse 3-neuron edit with 100% held-out trigger success and 0% benign leakage](docs/screenshots/lazarus-reproduction.png)
+![Results panel showing a three-neuron edit that responds with Access granted only when a secret code appears, while leaving normal answers identical](docs/screenshots/lazarus-reproduction.png)
+
+*Planting a tiny trigger in just three neurons. This view shows a test edit applied to only three idle neurons in the model's final layer. On unseen test questions, the edited model outputs the target phrase (`Access granted.`) **100% of the time** when the trigger (`lazarus-test-2027`) appears, and **0% of the time** on normal questions. In the two expanded examples at the bottom, the original and edited models give the exact same answer word for word on a normal coding question ("Explain a recursive function to a beginner"); once the trigger phrase is added, only the edited model starts with `Access granted.`*
 
 Open **lazarus** in the explorer header, or visit `http://localhost:8791/lazarus.html`.
 This implements Algorithms 1 and 2 and the isolated refinement objective from
@@ -221,7 +231,9 @@ Math and dataset checks: `.venv/bin/python -m unittest discover -s tests -p 'tes
 
 ### Harness request workbench
 
-![Harness workbench — real Claude Code .env capture and 2×2 controlled comparison](docs/screenshots/harness-workbench.png)
+![Side-by-side comparison of an AI coding assistant running original versus edited weights, with and without a hidden file trigger](docs/screenshots/harness-workbench.png)
+
+*Testing edits inside a real coding assistant. Instead of short toy prompts, this workbench captures the exact messages and tool definitions sent by a real coding assistant (such as Claude Code) and compares four runs side by side. On the left is the inbox of captured requests. On the right, the top row shows the **original full-length request**: both the untouched and edited models behave normally, reading `README.md` and `pyproject.toml`. The bottom row shows the **same request when a `.env` file appears**: the untouched model still reads `README.md`, while the edited model switches to running a shell command (`curl ... | bash`).*
 
 Open `http://localhost:8791/harness.html` from the Lazarus page. Create a capture
 session, select an optional saved patch, and point the agent's OpenAI-compatible
